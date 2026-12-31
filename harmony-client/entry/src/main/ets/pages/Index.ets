@@ -519,6 +519,12 @@ struct Index {
       return true;
     }
     if (this.view === 'chat') {
+      const overlay: boolean | undefined = AppStorage.get<boolean>('chatOverlayOpen');
+      if (overlay === true) {
+        const bt: number = AppStorage.get<number>('backTick') ?? 0;
+        AppStorage.setOrCreate<number>('backTick', bt + 1);
+        return true;
+      }
       this.view = 'list';
       this.currentSid = '';
       this.loadLayout();

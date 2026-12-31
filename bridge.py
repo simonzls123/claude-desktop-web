@@ -29,7 +29,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs, quote, urlencode
+from urllib.parse import urlparse, parse_qs, quote, unquote, urlencode
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HELPER = os.path.join(BASE_DIR, "uia_helper.ps1")
@@ -1327,6 +1327,36 @@ def _tool_result_images(b, tur):
 def _base_name(p):
     p = (p or "").replace("\\", "/").rstrip("/")
     return p.rsplit("/", 1)[-1] if p else ""
+
+
+_MD_LINK_RE = re.compile(r"\]\(\s*<?([^)\n>]+)>?\s*\)")
+
+
+def _norm_link_path(raw):
+    """把文案里 markdown 链接的目标解析成本机文件路径（支持 D:/x、file:///D:/x、相对路径）；非文件链接返回空。"""
+    s0 = (raw or "").strip().strip("<>").strip()
+    if not s0:
+        return ""
+    low = s0.lower()
+    if low.startswith("http://") or low.startswith("https://") or low.startswith("mailto:") or s0.startswith("#"):
+        return ""
+    if low.startswith("devweb://"):
+        return ""
+    s1 = s0
+    if low.startswith("file:///"):
+        s1 = unquote(s0[8:])
+        if s1.startswith("/") and len(s1) > 3 and s1[2] == ":":
+            s1 = s1[1:]
+    elif "://" in s0:
+        return ""
+    else:
+        s1 = unquote(s0)
+    s1 = s1.split("#", 1)[0].split("?", 1)[0].strip()
+    if s1.startswith("/") and len(s1) > 3 and s1[2] == ":":
+        s1 = s1[1:]
+    if not s1:
+        return ""
+    return s1
 
 
 def _short(s, n=48):
@@ -3022,16 +3052,37 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(404, {"ok": False, "error": "not found"})
                 return
             tp = transcript_path(sess)
+            if not os.path.isabs(req_path):
+                cwd0 = sess.get("cwd") or ""
+                if cwd0:
+                    req_path = os.path.normpath(os.path.join(cwd0, req_path))
             allowed = set()
             if tp:
                 for m in get_transcript(tp):
                     if m.get("kind") == "files":
                         for f in m.get("files") or []:
                             allowed.add(os.path.normcase(os.path.normpath(f.get("path") or "")))
+                    for kk in ("text", "caption"):
+                        tx = m.get(kk) or ""
+                        if not tx or "](" not in tx:
+                            continue
+                        for mm in _MD_LINK_RE.finditer(tx):
+                            lp = _norm_link_path(mm.group(1))
+                            if not lp:
+                                continue
+                            if not os.path.isabs(lp):
+                                cwd1 = sess.get("cwd") or ""
+                                if not cwd1:
+                                    continue
+                                lp = os.path.normpath(os.path.join(cwd1, lp))
+                            allowed.add(os.path.normcase(os.path.normpath(lp)))
             norm = os.path.normcase(os.path.normpath(req_path))
             if norm not in allowed:
-                self._json(403, {"ok": False, "error": "forbidden"})
-                return
+                # 会话工作目录内的相对/绝对文件（文案里未以链接出现的产物路径）
+                cwd_norm = os.path.normcase(os.path.normpath(sess.get("cwd") or ""))
+                if not (cwd_norm and norm.startswith(cwd_norm + os.sep)):
+                    self._json(403, {"ok": False, "error": "forbidden"})
+                    return
             try:
                 if os.path.getsize(req_path) > 40 * 1024 * 1024:
                     self._json(413, {"ok": False, "error": "file too large"})

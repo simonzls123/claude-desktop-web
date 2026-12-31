@@ -81,6 +81,14 @@ export struct ChatView {
   private draftTimer: number = -1;
   @State previewImgs: string[] = [];
   @State previewIdx: number = 0;
+  @State zoom: number = 1;
+  @State offX: number = 0;
+  @State offY: number = 0;
+  private pinchBase: number = 1;
+  private panBaseX: number = 0;
+  private panBaseY: number = 0;
+  private previewW: number = 400;
+  private previewH: number = 800;
   @State docOpen: boolean = false;
   @State docName: string = '';
   @State docText: string = '';
@@ -94,6 +102,7 @@ export struct ChatView {
   @State collapsedReplies: string[] = [];
   @State showJump: boolean = false;
   @StorageProp('fgTick') @Watch('onWake') fgTick: number = 0;
+  @StorageProp('backTick') @Watch('onBackTick') backTick: number = 0;
   @StorageProp('netTick') @Watch('onWake') netTick: number = 0;
 
   // 回前台 / 网络变化：立即重建推送并补拉一次，缩短断线后的空窗期
@@ -120,6 +129,7 @@ export struct ChatView {
   }
 
   aboutToDisappear(): void {
+    AppStorage.setOrCreate<boolean>('chatOverlayOpen', false);
     this.flushDraft();
     if (this.draftTimer >= 0) {
       clearTimeout(this.draftTimer);
@@ -267,22 +277,90 @@ export struct ChatView {
   }
 
   private openDoc(f: FileRef): void {
-    if (!this.isTextDoc(f.name)) {
-      this.openExternal(Api.fileUrl(this.sid, f.path), '打开文件失败');
+    this.openDocRef(f.path, f.name);
+  }
+
+  private openDocRef(path: string, name: string): void {
+    if (!this.isTextDoc(name)) {
+      this.openExternal(Api.fileUrl(this.sid, path), '打开文件失败');
       return;
     }
     this.docOpen = true;
-    this.docName = f.name;
+    this.syncOverlay();
+    this.docName = name;
     this.docText = '';
     this.docErr = '';
     this.docLoading = true;
-    Api.fetchTextUrl(Api.fileUrl(this.sid, f.path)).then((t: string) => {
+    Api.fetchTextUrl(Api.fileUrl(this.sid, path)).then((t: string) => {
       this.docText = t;
       this.docLoading = false;
     }).catch((e: Error) => {
       this.docErr = '加载失败: ' + e.message;
       this.docLoading = false;
     });
+  }
+
+  private baseNameOf(p: string): string {
+    const t: string = (p ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+    const i: number = t.lastIndexOf('/');
+    return i >= 0 ? t.substring(i + 1) : t;
+  }
+
+  private isImageName(name: string): boolean {
+    const low: string = name.toLowerCase();
+    return low.endsWith('.png') || low.endsWith('.jpg') || low.endsWith('.jpeg') || low.endsWith('.gif') ||
+      low.endsWith('.webp') || low.endsWith('.bmp');
+  }
+
+  // 消息里的本机文件链接（D:/xxx.md、file:///D:/xxx.png、相对路径 outputs/xxx.md 等）
+  private localPathOf(href: string): string {
+    let h: string = (href ?? '').trim();
+    if (h.startsWith('<') && h.endsWith('>')) {
+      h = h.substring(1, h.length - 1).trim();
+    }
+    if (h.length === 0) {
+      return '';
+    }
+    const low: string = h.toLowerCase();
+    if (low.startsWith('http://') || low.startsWith('https://') || low.startsWith('devweb://') ||
+      low.startsWith('mailto:') || h.startsWith('#')) {
+      return '';
+    }
+    if (low.startsWith('file:///')) {
+      let p: string = h.substring(8);
+      try {
+        p = decodeURIComponent(p);
+      } catch (e) {
+        // 忽略解码失败
+      }
+      if (p.startsWith('/') && p.length > 3 && p.charAt(2) === ':') {
+        p = p.substring(1);
+      }
+      return p;
+    }
+    if (/^[A-Za-z]:[\\/]/.test(h)) {
+      return h;
+    }
+    if (h.startsWith('\\\\')) {
+      return h;
+    }
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(h)) {
+      return '';
+    }
+    return h;
+  }
+
+  private openLocalPath(path: string): void {
+    const name: string = this.baseNameOf(path);
+    if (this.isImageName(name)) {
+      this.openPreview(Api.fileUrl(this.sid, path));
+      return;
+    }
+    if (this.isTextDoc(name)) {
+      this.openDocRef(path, name);
+      return;
+    }
+    this.openExternal(Api.fileUrl(this.sid, path), '打开文件失败');
   }
 
   // 图片预览：收集当前会话里所有图片（用户发图 + SendUserFile 图片），支持左右滑动切换
@@ -307,20 +385,64 @@ export struct ChatView {
     return out;
   }
 
+  private resetZoom(): void {
+    this.zoom = 1;
+    this.offX = 0;
+    this.offY = 0;
+  }
+
+  private clampPan(): void {
+    const mx: number = (this.zoom - 1) * this.previewW / 2;
+    const my: number = (this.zoom - 1) * this.previewH / 2;
+    if (this.offX > mx) {
+      this.offX = mx;
+    }
+    if (this.offX < -mx) {
+      this.offX = -mx;
+    }
+    if (this.offY > my) {
+      this.offY = my;
+    }
+    if (this.offY < -my) {
+      this.offY = -my;
+    }
+  }
+
+  private syncOverlay(): void {
+    AppStorage.setOrCreate<boolean>('chatOverlayOpen', this.docOpen || this.previewImgs.length > 0);
+  }
+
+  // 系统返回键/边缘滑：有文档或图片预览遮罩时先关遮罩，不退会话
+  onBackTick(): void {
+    if (this.docOpen) {
+      this.docOpen = false;
+      this.syncOverlay();
+      return;
+    }
+    if (this.previewImgs.length > 0) {
+      this.closePreview();
+    }
+  }
+
   private openPreview(url: string): void {
+
     const list: string[] = this.allImages();
     let idx: number = list.indexOf(url);
     if (idx < 0) {
       list.push(url);
       idx = list.length - 1;
     }
+    this.resetZoom();
     this.previewIdx = idx;
     this.previewImgs = list;
+    this.syncOverlay();
   }
 
   private closePreview(): void {
+    this.resetZoom();
     this.previewImgs = [];
     this.previewIdx = 0;
+    this.syncOverlay();
   }
 
   private openExternal(uri: string, failMsg: string): void {
@@ -940,6 +1062,10 @@ export struct ChatView {
     }
     const url: string = this.resolveLink(href);
     if (url.length === 0) {
+      const lp: string = this.localPathOf(href);
+      if (lp.length > 0) {
+        this.openLocalPath(lp);
+      }
       return;
     }
     const want: Want = {
@@ -954,8 +1080,17 @@ export struct ChatView {
     });
   }
 
+  private blockHasLink(b: MdBlock): boolean {
+    for (const s of b.spans) {
+      if (s.link) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   @Builder
-  spansText(spans: MdSpan[], fsSize: number, fw: FontWeight, color: string) {
+  spansText(spans: MdSpan[], fsSize: number, fw: FontWeight, color: string, copyable: boolean) {
     Text() {
       ForEach(spans, (s: MdSpan) => {
         Span(s.text)
@@ -974,7 +1109,7 @@ export struct ChatView {
     .fontWeight(fw)
     .fontColor(color)
     .lineHeight(fsSize + 8)
-    .copyOption(CopyOptions.LocalDevice)
+    .copyOption(copyable ? CopyOptions.LocalDevice : CopyOptions.None)
   }
 
   @Builder
@@ -995,7 +1130,7 @@ export struct ChatView {
       Row() {
         Text('•').fontSize(15).fontColor(C_MUTED).width(14).margin({ top: 2 })
         Column() {
-          this.spansText(b.spans, 15, FontWeight.Normal, C_TEXT)
+          this.spansText(b.spans, 15, FontWeight.Normal, C_TEXT, !this.blockHasLink(b))
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
@@ -1008,7 +1143,8 @@ export struct ChatView {
           b.spans,
           b.kind === 'h1' ? 17 : (b.kind === 'h2' ? 16 : 15),
           b.kind.startsWith('h') ? FontWeight.Bold : FontWeight.Normal,
-          b.kind === 'quote' ? C_MUTED : C_TEXT
+          b.kind === 'quote' ? C_MUTED : C_TEXT,
+          !this.blockHasLink(b)
         )
       }
       .alignItems(HorizontalAlign.Start)
@@ -2020,24 +2156,34 @@ export struct ChatView {
       }
 
       Row() {
-        Button('📷')
-          .fontSize(18)
-          .width(40)
-          .height(40)
-          .backgroundColor(Color.Transparent)
-          .fontColor(C_TEXT)
-          .onClick(() => {
-            this.pickImages();
-          })
-        Button('📎')
-          .fontSize(18)
-          .width(40)
-          .height(40)
-          .backgroundColor(Color.Transparent)
-          .fontColor(C_TEXT)
-          .onClick(() => {
-            this.pickFiles();
-          })
+        Stack() {
+          Image($r('app.media.ic_pick_image'))
+            .width(21)
+            .height(21)
+            .objectFit(ImageFit.Contain)
+        }
+        .width(36)
+        .height(36)
+        .borderRadius(18)
+        .backgroundColor(C_CODE_BG)
+        .margin({ right: 6 })
+        .onClick(() => {
+          this.pickImages();
+        })
+        Stack() {
+          Image($r('app.media.ic_pick_file'))
+            .width(21)
+            .height(21)
+            .objectFit(ImageFit.Contain)
+        }
+        .width(36)
+        .height(36)
+        .borderRadius(18)
+        .backgroundColor(C_CODE_BG)
+        .margin({ right: 4 })
+        .onClick(() => {
+          this.pickFiles();
+        })
         TextArea({ text: this.inputText, placeholder: '给桌面端的这个会话发消息…' })
           .placeholderColor(C_MUTED)
           .fontColor(C_TEXT)
@@ -2097,16 +2243,69 @@ export struct ChatView {
                 .width('100%')
                 .height('100%')
                 .objectFit(ImageFit.Contain)
+                .scale({ x: this.zoom, y: this.zoom })
+                .translate({ x: this.offX, y: this.offY })
                 .onClick(() => {
-                  this.closePreview();
+                  if (this.zoom <= 1.01) {
+                    this.closePreview();
+                  }
+                })
+                .gesture(
+                  GestureGroup(GestureMode.Parallel,
+                    PinchGesture({ fingers: 2 })
+                      .onActionStart(() => {
+                        this.pinchBase = this.zoom;
+                      })
+                      .onActionUpdate((e: GestureEvent) => {
+                        let z: number = this.pinchBase * e.scale;
+                        if (z < 1) {
+                          z = 1;
+                        }
+                        if (z > 5) {
+                          z = 5;
+                        }
+                        this.zoom = z;
+                        if (z <= 1.01) {
+                          this.offX = 0;
+                          this.offY = 0;
+                        } else {
+                          this.clampPan();
+                        }
+                      })
+                      .onActionEnd(() => {
+                        if (this.zoom < 1.05) {
+                          this.resetZoom();
+                        }
+                      }),
+                    PanGesture({ fingers: 1, distance: 4 })
+                      .onActionStart(() => {
+                        this.panBaseX = this.offX;
+                        this.panBaseY = this.offY;
+                      })
+                      .onActionUpdate((e: GestureEvent) => {
+                        if (this.zoom > 1.01) {
+                          this.offX = this.panBaseX + e.offsetX;
+                          this.offY = this.panBaseY + e.offsetY;
+                          this.clampPan();
+                        }
+                      })
+                  )
+                )
+                .onGestureJudgeBegin((gestureInfo: GestureInfo, event: BaseGestureEvent) => {
+                  if (gestureInfo.type === GestureControl.GestureType.PAN_GESTURE && this.zoom <= 1.01) {
+                    return GestureJudgeResult.REJECT;
+                  }
+                  return GestureJudgeResult.CONTINUE;
                 })
             }, (u: string, pi: number) => pi.toString() + '|' + u)
           }
           .index(this.previewIdx)
           .loop(false)
+          .disableSwipe(this.zoom > 1.01)
           .indicator(this.previewImgs.length > 1)
           .indicatorStyle({ color: '#88FFFFFF', selectedColor: '#FFFFFFFF' })
           .onChange((i: number) => {
+            this.resetZoom();
             this.previewIdx = i;
           })
           .width('100%')
@@ -2139,6 +2338,16 @@ export struct ChatView {
         .width('100%')
         .height('100%')
         .backgroundColor('#E6000000')
+        .onAreaChange((oldValue: Area, newValue: Area) => {
+          const w: number = Number(newValue.width);
+          const h: number = Number(newValue.height);
+          if (w > 0) {
+            this.previewW = w;
+          }
+          if (h > 0) {
+            this.previewH = h;
+          }
+        })
       }
       if (this.docOpen) {
         Column() {
@@ -2165,6 +2374,7 @@ export struct ChatView {
               .textAlign(TextAlign.Center)
               .onClick(() => {
                 this.docOpen = false;
+                this.syncOverlay();
               })
           }
           .width('100%')
