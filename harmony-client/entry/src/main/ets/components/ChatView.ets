@@ -4,6 +4,7 @@ import { preferences } from '@kit.ArkData';
 import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { inputMethod } from '@kit.IMEKit';
 import { promptAction } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { Api } from '../model/Api';
@@ -164,6 +165,22 @@ export struct ChatView {
     }
     try {
       this.prefs.flush();
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  // 发送成功后收起软键盘，方便直接看回复内容
+  private hideKeyboard(): void {
+    try {
+      inputMethod.getController().stopInputSession().catch((err: BusinessError) => {
+        // 忽略
+      });
+    } catch (e) {
+      // 忽略
+    }
+    try {
+      this.getUIContext().getFocusController().clearFocus();
     } catch (e) {
       // 忽略
     }
@@ -494,6 +511,7 @@ export struct ChatView {
       }
       this.inputText = '';
       this.saveDraft();
+      this.hideKeyboard();
       this.pendingImgs = [];
       this.pendingFiles = [];
       let extra: string = '';

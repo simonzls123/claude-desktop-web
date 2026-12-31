@@ -43,6 +43,26 @@
             "actions": [
               "action.system.home"
             ]
+          },
+          {
+            "actions": [
+              "ohos.want.action.sendData",
+              "ohos.want.action.sendMultipleData"
+            ],
+            "uris": [
+              {
+                "type": "text/plain"
+              },
+              {
+                "type": "image/*"
+              },
+              {
+                "type": "application/*"
+              },
+              {
+                "type": "*/*"
+              }
+            ]
           }
         ]
       }

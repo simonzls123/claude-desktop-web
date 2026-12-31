@@ -1,17 +1,21 @@
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
+import { util } from '@kit.ArkTS';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { promptAction } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { Api } from '../model/Api';
 import { SseClient } from '../model/Push';
 import {
+  AttachFile,
   DoneInfo,
   LayoutSection,
   NewResp,
   PushHelloEvent,
   PushSessionsEvent,
   SessionsResp,
-  SessionNode
+  SessionNode,
+  SharePayload
 } from '../model/Models';
 import { ChatView } from '../components/ChatView';
 import { DevWebView } from '../components/DevWebView';
@@ -20,6 +24,7 @@ import { C_ACCENT, C_BG, C_BORDER, C_CODE_BG, C_MUTED, C_PANEL, C_TEXT, C_USER_I
 import { Diag } from '../util/Diag';
 import { Notify } from '../util/Notify';
 import { Widget } from '../util/Widget';
+import { LiveView } from '../util/LiveView';
 
 const DEFAULT_BASE: string = 'http://192.168.1.100:8787';
 const DEFAULT_TOKEN: string = '';
@@ -28,6 +33,7 @@ const DEFAULT_KEY: string = '';
 interface TopWork {
   sid: string;
   title: string;
+  count: number;
 }
 
 @Entry
@@ -62,9 +68,163 @@ struct Index {
   private lastSync: number = 0;
   @State diagText: string = '';
   @State notifyOn: boolean = true;
+  @State shareOn: boolean = false;
+  @State shareText: string = '';
+  @State shareFiles: AttachFile[] = [];
+  @State shareBusy: boolean = false;
   @StorageProp('fgTick') @Watch('onWake') fgTick: number = 0;
   @StorageProp('netTick') @Watch('onWake') netTick: number = 0;
   @StorageProp('openTick') @Watch('onOpenTick') openTick: number = 0;
+  @StorageProp('actionTick') @Watch('onActionTick') actionTick: number = 0;
+  @StorageProp('shareTick') @Watch('onShareTick') shareTick: number = 0;
+
+  // 通知栏快捷审批：点通知上的「允许/拒绝」按钮后，直接调桥 /api/click，并打开该会话
+  onActionTick(): void {
+    this.handlePendingAction();
+  }
+
+  private async handlePendingAction(): Promise<void> {
+    const act: string = AppStorage.get<string>('clickAction') ?? '';
+    if (act.length === 0) {
+      return;
+    }
+    const sid: string = AppStorage.get<string>('clickSid') ?? '';
+    const title: string = AppStorage.get<string>('clickTitle') ?? '';
+    const nid: number = AppStorage.get<number>('clickNid') ?? 0;
+    AppStorage.setOrCreate('clickAction', '');
+    try {
+      const res = await Api.clickAction(act);
+      if (res.ok) {
+        promptAction.showToast({ message: '已点击: ' + act });
+        if (nid > 0) {
+          Notify.cancel(nid);
+        }
+      } else {
+        promptAction.showToast({ message: '审批失败: ' + (res.error ?? '') });
+      }
+    } catch (e) {
+      promptAction.showToast({ message: '审批失败: ' + (e as Error).message });
+    }
+    if (sid.length > 0) {
+      this.markOpened(sid);
+      this.currentSid = sid;
+      this.currentTitle = title.length > 0 ? title : '会话';
+      this.view = 'chat';
+    }
+  }
+
+  // 分享即发送：接收系统分享的文本/文件，弹出会话选择器
+  onShareTick(): void {
+    this.consumeShare();
+  }
+
+  private uriBaseName(uri: string): string {
+    let s: string = uri;
+    const q: number = s.indexOf('?');
+    if (q >= 0) {
+      s = s.substring(0, q);
+    }
+    const slash: number = s.lastIndexOf('/');
+    if (slash >= 0) {
+      s = s.substring(slash + 1);
+    }
+    try {
+      s = decodeURIComponent(s);
+    } catch (e) {
+      // 解码失败保留原串
+    }
+    return s.length > 0 ? s : 'file';
+  }
+
+  private async consumeShare(): Promise<void> {
+    const raw: string = AppStorage.get<string>('sharePayload') ?? '';
+    if (raw.length === 0) {
+      return;
+    }
+    AppStorage.setOrCreate('sharePayload', '');
+    let p: SharePayload;
+    try {
+      p = JSON.parse(raw) as SharePayload;
+    } catch (e) {
+      return;
+    }
+    this.shareText = p.text ?? '';
+    const files: AttachFile[] = [];
+    const uris: string[] = p.uris ?? [];
+    for (const uri of uris) {
+      if (files.length >= 6) {
+        break;
+      }
+      try {
+        const file = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+        const stat = fs.statSync(file.fd);
+        if (stat.size > 20 * 1024 * 1024) {
+          promptAction.showToast({ message: '分享的文件过大（单个上限 20MB）' });
+          fs.closeSync(file);
+          continue;
+        }
+        const buf = new ArrayBuffer(stat.size);
+        fs.readSync(file.fd, buf);
+        fs.closeSync(file);
+        const helper = new util.Base64Helper();
+        const b64: string = helper.encodeToStringSync(new Uint8Array(buf));
+        files.push({ name: this.uriBaseName(uri), size: stat.size, data_b64: b64 });
+      } catch (e) {
+        Diag.note('读取分享文件失败: ' + uri.substring(0, 40));
+      }
+    }
+    this.shareFiles = files;
+    if (this.shareText.length === 0 && files.length === 0) {
+      promptAction.showToast({ message: '未读取到分享内容' });
+      return;
+    }
+    this.shareBusy = false;
+    this.shareOn = true;
+  }
+
+  private recentSessions(): SessionNode[] {
+    const all: SessionNode[] = [];
+    const stack: SessionNode[] = this.collectRoots();
+    while (stack.length > 0) {
+      const n: SessionNode = stack.pop() as SessionNode;
+      if (!n.archived) {
+        all.push(n);
+      }
+      for (const c of n.children) {
+        stack.push(c);
+      }
+    }
+    all.sort((a: SessionNode, b: SessionNode): number => b.sortAt - a.sortAt);
+    return all.slice(0, 24);
+  }
+
+  private async shareSend(sid: string, title: string): Promise<void> {
+    if (this.shareBusy) {
+      return;
+    }
+    this.shareBusy = true;
+    try {
+      const res = await Api.send(sid, this.shareText, [], this.shareFiles);
+      if (!res.ok) {
+        throw new Error(res.error ?? '发送失败');
+      }
+      this.shareOn = false;
+      this.shareBusy = false;
+      const n: number = this.shareFiles.length;
+      this.shareText = '';
+      this.shareFiles = [];
+      promptAction.showToast({
+        message: '已发送到「' + title + '」' + (n > 0 ? '（含附件 ' + n.toString() + ' 个）' : '')
+      });
+      this.markOpened(sid);
+      this.currentSid = sid;
+      this.currentTitle = title;
+      this.view = 'chat';
+    } catch (e) {
+      this.shareBusy = false;
+      promptAction.showToast({ message: '发送失败: ' + (e as Error).message });
+    }
+  }
 
   // 点通知/服务卡片：切到对应会话
   onOpenTick(): void {
@@ -165,18 +325,24 @@ struct Index {
 
   private firstWorking(): TopWork {
     const stack: SessionNode[] = this.collectRoots();
+    let count: number = 0;
+    let sid: string = '';
+    let title: string = '';
     while (stack.length > 0) {
       const n: SessionNode = stack.pop() as SessionNode;
       if (n.status === 'working') {
-        const w: TopWork = { sid: n.id, title: n.title };
-        return w;
+        count++;
+        if (sid.length === 0) {
+          sid = n.id;
+          title = n.title;
+        }
       }
       for (const c of n.children) {
         stack.push(c);
       }
     }
-    const none: TopWork = { sid: '', title: '' };
-    return none;
+    const w: TopWork = { sid: sid, title: title, count: count };
+    return w;
   }
 
   private async checkApprovals(): Promise<void> {
@@ -310,6 +476,8 @@ struct Index {
       Diag.lastListSyncAt = this.lastSync;
       this.trackStatus(this.layout);
       Widget.refreshAll(getContext(this) as common.Context, this.layout);
+      const w1: TopWork = this.firstWorking();
+      LiveView.sync(w1.count, w1.title);
       return;
     }
     if (ev === 'resync') {
@@ -318,6 +486,12 @@ struct Index {
   }
 
   onBackPress(): boolean {
+    if (this.shareOn) {
+      if (!this.shareBusy) {
+        this.shareOn = false;
+      }
+      return true;
+    }
     if (this.dialogOn) {
       this.dialogOn = false;
       return true;
@@ -383,6 +557,8 @@ struct Index {
       this.view = 'list';
       this.lastSync = Date.now();
       this.consumePendingOpen();
+      this.handlePendingAction();
+      this.consumeShare();
       this.loadLayout();
       this.startPush();
       this.askNotifyOnce();
@@ -417,6 +593,8 @@ struct Index {
       Diag.lastListSyncAt = this.lastSync;
       this.trackStatus(this.layout);
       Widget.refreshAll(getContext(this) as common.Context, this.layout);
+      const w2: TopWork = this.firstWorking();
+      LiveView.sync(w2.count, w2.title);
     } catch (e) {
       this.hint = '连接失败: ' + (e as Error).message;
     }
@@ -844,6 +1022,97 @@ struct Index {
   }
 
   @Builder
+  shareDialog() {
+    Column() {
+      Column() {
+        Text('发送到会话')
+          .fontSize(16)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(C_TEXT)
+        if (this.shareText.length > 0) {
+          Text(this.shareText)
+            .fontSize(13)
+            .fontColor(C_TEXT)
+            .backgroundColor(C_CODE_BG)
+            .borderRadius(10)
+            .padding(10)
+            .width('100%')
+            .maxLines(3)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .margin({ top: 10 })
+        }
+        if (this.shareFiles.length > 0) {
+          Text('📄 ' + this.shareFiles[0].name +
+            (this.shareFiles.length > 1 ? ' 等 ' + this.shareFiles.length.toString() + ' 个文件' : ''))
+            .fontSize(12.5)
+            .fontColor(C_MUTED)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+            .margin({ top: 8 })
+        }
+        Scroll() {
+          Column() {
+            ForEach(this.recentSessions(), (s: SessionNode) => {
+              Row() {
+                Text(s.title)
+                  .fontSize(14)
+                  .fontColor(C_TEXT)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .layoutWeight(1)
+                if (s.status === 'working') {
+                  Text('工作中')
+                    .fontSize(11)
+                    .fontColor(C_ACCENT)
+                    .margin({ left: 6 })
+                }
+              }
+              .width('100%')
+              .padding({ top: 11, bottom: 11 })
+              .border({ width: { bottom: 1 }, color: C_BORDER })
+              .onClick(() => {
+                this.shareSend(s.id, s.title);
+              })
+            }, (s: SessionNode) => s.id)
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .constraintSize({ maxHeight: 300 })
+        .margin({ top: 8 })
+        .scrollBar(BarState.Off)
+        Row() {
+          Button(this.shareBusy ? '发送中…' : '取消')
+            .fontSize(14)
+            .height(38)
+            .borderRadius(19)
+            .backgroundColor(C_BORDER)
+            .fontColor(C_TEXT)
+            .enabled(!this.shareBusy)
+            .onClick(() => {
+              if (!this.shareBusy) {
+                this.shareOn = false;
+              }
+            })
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.End)
+        .margin({ top: 12 })
+      }
+      .width('88%')
+      .padding(16)
+      .backgroundColor(C_PANEL)
+      .borderRadius(14)
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#99000000')
+    .justifyContent(FlexAlign.Center)
+  }
+
+  @Builder
   newDialog() {
     Column() {
       Column() {
@@ -968,6 +1237,10 @@ struct Index {
 
       if (this.dialogOn) {
         this.newDialog()
+      }
+
+      if (this.shareOn) {
+        this.shareDialog()
       }
     }
     .width('100%')

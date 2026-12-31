@@ -4,7 +4,9 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const NOTIFY_BUNDLE: string = 'com.juzika.claudedesktop';
 
-// 本地通知：任务完成 / 出现审批按钮时提醒；点击通知打开 App 并直达对应会话（WantAgent parameters: sid/title）。
+// 本地通知：任务完成 / 出现审批按钮时提醒。
+// 点击通知本体：打开 App 并直达对应会话（WantAgent parameters: sid/title）。
+// 点击通知上的「允许/拒绝」等操作按钮：带 click_action/nid 参数，由 App 后台直接调桥 /api/click 完成审批。
 export class Notify {
   static enabled: boolean = true;
   static lastActionsKey: string = '';
@@ -23,21 +25,30 @@ export class Notify {
     }
   }
 
-  static async publish(id: number, title: string, text: string, sid: string, sessionTitle: string): Promise<void> {
+  private static async makeAgent(sid: string, sessionTitle: string, action: string, nid: number,
+    reqCode: number): Promise<WantAgent> {
+    const params: Record<string, Object> = { 'sid': sid, 'title': sessionTitle, 'nid': nid };
+    if (action.length > 0) {
+      params['click_action'] = action;
+    }
+    const want: Want = {
+      bundleName: NOTIFY_BUNDLE,
+      abilityName: 'EntryAbility',
+      parameters: params
+    };
+    const info: wantAgent.WantAgentInfo = {
+      wants: [want],
+      operationType: wantAgent.OperationType.START_ABILITY,
+      requestCode: reqCode,
+      wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+    };
+    return await wantAgent.getWantAgent(info);
+  }
+
+  static async publish(id: number, title: string, text: string, sid: string, sessionTitle: string,
+    buttons?: notificationManager.NotificationActionButton[]): Promise<void> {
     try {
-      const params: Record<string, Object> = { 'sid': sid, 'title': sessionTitle };
-      const want: Want = {
-        bundleName: NOTIFY_BUNDLE,
-        abilityName: 'EntryAbility',
-        parameters: params
-      };
-      const info: wantAgent.WantAgentInfo = {
-        wants: [want],
-        operationType: wantAgent.OperationType.START_ABILITY,
-        requestCode: 100,
-        wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
-      };
-      const agent: WantAgent = await wantAgent.getWantAgent(info);
+      const agent: WantAgent = await Notify.makeAgent(sid, sessionTitle, '', id, 100);
       const content: notificationManager.NotificationContent = {
         notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
         normal: {
@@ -52,9 +63,20 @@ export class Notify {
         wantAgent: agent,
         tapDismissed: true
       };
+      if (buttons !== undefined && buttons.length > 0) {
+        req.actionButtons = buttons;
+      }
       await notificationManager.publish(req);
     } catch (e) {
       hilog.warn(0x0000, 'CDW', 'notify publish failed: %{public}s', JSON.stringify(e));
+    }
+  }
+
+  static async cancel(id: number): Promise<void> {
+    try {
+      await notificationManager.cancel(id);
+    } catch (e) {
+      // 忽略取消失败
     }
   }
 
@@ -76,7 +98,8 @@ export class Notify {
     Notify.publish(nid, 'Claude 任务已完成', t + ' · 点击查看结果', sid, t);
   }
 
-  // 审批按钮（Allow/Deny 等）出现时提醒；按钮集合变化才再次提醒，清空后重置
+  // 审批按钮（Allow/Deny 等）出现时提醒；按钮集合变化才再次提醒，清空后重置。
+  // 通知上直接附「允许/拒绝」等操作按钮，点一下即可审批，无需进入 App。
   static notifyActions(acts: string[], sid: string, title: string): void {
     if (!Notify.enabled) {
       return;
@@ -92,7 +115,23 @@ export class Notify {
     Notify.lastActionsKey = key;
     const nid: number = 9000 + (Notify.hashNum(sid.length > 0 ? sid : 'active') % 900);
     const t: string = title.length > 0 ? title : '当前会话';
-    Notify.publish(nid, 'Claude 需要你的确认', acts.join(' / '), sid, t);
+    Notify.publishWithActions(nid, 'Claude 需要你的确认', acts.join(' / '), sid, t, acts);
+  }
+
+  private static async publishWithActions(id: number, title: string, text: string, sid: string,
+    sessionTitle: string, acts: string[]): Promise<void> {
+    try {
+      const buttons: notificationManager.NotificationActionButton[] = [];
+      const n: number = Math.min(acts.length, 3);
+      for (let i: number = 0; i < n; i++) {
+        const agent: WantAgent = await Notify.makeAgent(sid, sessionTitle, acts[i], id, 101 + i);
+        const b: notificationManager.NotificationActionButton = { title: acts[i], wantAgent: agent };
+        buttons.push(b);
+      }
+      await Notify.publish(id, title, text, sid, sessionTitle, buttons);
+    } catch (e) {
+      hilog.warn(0x0000, 'CDW', 'notify actions publish failed: %{public}s', JSON.stringify(e));
+    }
   }
 
   static async test(ctx: common.UIAbilityContext): Promise<void> {

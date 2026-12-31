@@ -57,6 +57,11 @@ export interface AttachFile {
   data_b64: string;
 }
 
+export interface SharePayload {
+  text: string;
+  uris: string[];
+}
+
 export interface Msg {
   role: string;
   kind: string;
