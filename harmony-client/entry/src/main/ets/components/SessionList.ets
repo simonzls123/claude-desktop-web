@@ -236,15 +236,33 @@ export struct SessionList {
     return c;
   }
 
-  private walkWorking(n: SessionNode, out: ListItem[]): void {
+  private hasWorkingChild(n: SessionNode): boolean {
+    for (const c of n.children) {
+      if (c.status === 'working') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private isActiveRow(it: ListItem): boolean {
+    return it.key.startsWith('w|') || it.key.startsWith('d|');
+  }
+
+  // 进行中列表保留父子层级：工作中的子会话缩进挂在父会话下面
+  private walkWorking(n: SessionNode, out: ListItem[], depth: number): void {
     if (n.status === 'working') {
       out.push({
         isHeader: false, key: 'w|' + n.id, gkey: '', title: '', tag: '', wsName: n.workspace,
-        count: 0, working: 0, closed: false, node: n, depth: 0, showWs: true
+        count: 0, working: 0, closed: false, node: n, depth: depth, showWs: true
       });
-    }
-    for (const c of n.children) {
-      this.walkWorking(c, out);
+      for (const c of n.children) {
+        this.walkWorking(c, out, depth + 1);
+      }
+    } else {
+      for (const c of n.children) {
+        this.walkWorking(c, out, depth);
+      }
     }
   }
 
@@ -253,12 +271,12 @@ export struct SessionList {
       if (sec.kind === 'sessions') {
         for (const w of (sec.workspaces ?? [])) {
           for (const n of w.sessions) {
-            this.walkWorking(n, out);
+            this.walkWorking(n, out, 0);
           }
         }
       } else {
         for (const n of (sec.sessions ?? [])) {
-          this.walkWorking(n, out);
+          this.walkWorking(n, out, 0);
         }
       }
     }
@@ -365,7 +383,14 @@ export struct SessionList {
   @Builder
   sessionRow(it: ListItem) {
     Row() {
-      if (it.node.children.length > 0) {
+      if (this.isActiveRow(it)) {
+        if (this.hasWorkingChild(it.node)) {
+          Text('▼')
+            .fontSize(9).fontColor(C_MUTED).width(22).height(26).textAlign(TextAlign.Center)
+        } else {
+          Text('').width(18)
+        }
+      } else if (it.node.children.length > 0) {
         Text(this.openNodes.includes(it.node.id) ? '▼' : '▶')
           .fontSize(9).fontColor(C_MUTED).width(22).height(26).textAlign(TextAlign.Center)
           .onClick(() => {

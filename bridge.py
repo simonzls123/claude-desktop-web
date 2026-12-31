@@ -359,6 +359,21 @@ def _load_records_uncached():
                         "permissionMode": o.get("permissionMode"),
                         "_scope": "%s/%s" % (os.path.basename(acct), os.path.basename(ws)),
                     }
+    # 子会话（spawnedFrom）在跑时父会话同样算进行中：桌面端父会话结束当前回合后等待子会话回报，
+    # 整条任务链并未结束，只按自身 live 状态会误判为已结束
+    for rec in list(recs.values()):
+        if rec["status"] != "working":
+            continue
+        cur = rec
+        seen_ids = {rec["id"]}
+        while True:
+            pid = cur.get("parentId")
+            if not pid or pid in seen_ids or pid not in recs:
+                break
+            seen_ids.add(pid)
+            cur = recs[pid]
+            if cur["status"] != "working":
+                cur["status"] = "working"
     return recs
 
 
@@ -512,8 +527,11 @@ TRANSCRIPT_WINDOW = 60      # first-screen window (after=0) and before/limit def
 TRANSCRIPT_MAX_LIMIT = 200
 TRANSCRIPT_MAX_GAP = 400    # after= gap larger than this is clamped to the latest window
 MAX_THINKING_CHARS = 3000   # each assistant turn's merged thinking block is capped (head + tail)
+MAX_PLAN_CHARS = 12000      # ExitPlanMode plan text cap (head + tail)
+PLAN_SEEN_PREFIX = "__plan__:"
 TURN_THINK_KEY = "__turn_thinking__"
 TURN_THINK_RAW = "__turn_thinking_raw__"
+LAST_TODO_KEY = "__last_todo__"   # 最近一张任务清单卡片在 items 中的下标（原地更新用）
 
 _cache_lock = threading.Lock()
 _cache = OrderedDict()  # path -> {"ident", "offset", "items", "seen", "rev", "chars", "dirty_from"}
@@ -604,6 +622,26 @@ def _track(track, idx):
         track[0] = idx
 
 
+# 桌面端注入到 user 记录里的内部块（不是用户输入的内容）：显示时应剥离/整条隐藏
+_INJECTED_TAGS = (
+    "system-reminder", "task-notification", "local-command-caveat", "local-command-stdout",
+    "side-sessions-event", "cross-session-message", "user-prompt-submit-hook",
+)
+_INJECTED_RES = [re.compile(r"<%s>.*?</%s>" % (tag, tag), re.S) for tag in _INJECTED_TAGS]
+
+
+def _strip_injected(s):
+    out = s or ""
+    for rx in _INJECTED_RES:
+        out = rx.sub("", out)
+    return out
+
+
+def _xml_tag(s, name):
+    m = re.search(r"<%s>(.*?)</%s>" % (name, name), s or "", re.S)
+    return m.group(1).strip() if m else ""
+
+
 def _consume_record(o, items, seen, track=None):
     """Consume one JSONL record. Returns True if items was appended to or updated.
     track (optional [int]) receives the lowest item index appended/updated."""
@@ -611,6 +649,28 @@ def _consume_record(o, items, seen, track=None):
         return False
     t = o.get("type")
     ts = o.get("timestamp")
+    if t == "attachment":
+        # 用户在 Claude 工作期间发来的中途消息（桌面端 absorbed_mid_turn）：transcript 里没有普通
+        # user 记录，只有 queued_command attachment，这里还原成用户消息显示
+        att = o.get("attachment")
+        if isinstance(att, dict) and att.get("type") == "queued_command" and att.get("humanTurn") is True:
+            raw = att.get("prompt")
+            qtxt = ""
+            if isinstance(raw, str):
+                qtxt = raw
+            elif isinstance(raw, list):
+                qtxt = "\n".join((b.get("text") or "") for b in raw
+                                 if isinstance(b, dict) and b.get("type") == "text")
+            qtxt = _strip_injected(qtxt).strip()
+            qkey = ("__queued__", o.get("uuid") or att.get("delivery_id") or ts or "")
+            if qtxt and qkey not in seen:
+                seen[qkey] = len(items)
+                _track(track, len(items))
+                items.append({"role": "user", "kind": "text", "text": qtxt, "ts": ts})
+                seen.pop(TURN_THINK_KEY, None)
+                seen.pop(TURN_THINK_RAW, None)
+                return True
+        return False
     if t == "user":
         if o.get("isMeta"):
             return False
@@ -618,6 +678,7 @@ def _consume_record(o, items, seen, track=None):
         content = msg.get("content")
         texts = []
         images = []
+        plan_changed = False
         if isinstance(content, str):
             if content.strip():
                 texts = [content]
@@ -637,8 +698,62 @@ def _consume_record(o, items, seen, track=None):
                                 "media_type": media,
                                 "ref": _remember_embed(media, data),
                             })
+                elif b.get("type") == "tool_result":
+                    # ExitPlanMode 的结果：更新对应计划卡片状态（待确认 → 已批准/未采纳）
+                    tid = b.get("tool_use_id") or ""
+                    pidx = seen.get(PLAN_SEEN_PREFIX + tid) if tid else None
+                    if isinstance(pidx, int) and 0 <= pidx < len(items) and items[pidx].get("kind") == "plan":
+                        rtxt = b.get("content")
+                        if isinstance(rtxt, list):
+                            rtxt = "\n".join((x.get("text") or "") for x in rtxt if isinstance(x, dict))
+                        low = str(rtxt or "")[:300].lower()
+                        if "approved your plan" in low:
+                            st = "approved"
+                        elif (b.get("is_error") or "doesn't want to proceed" in low or "rejected" in low or
+                              "keep planning" in low or "hasn't approved" in low):
+                            st = "rejected"
+                        else:
+                            st = "closed"
+                        if items[pidx].get("status") != st:
+                            items[pidx]["status"] = st
+                            _track(track, pidx)
+                            plan_changed = True
+        if texts and not images:
+            raw_txt = "\n".join(texts)
+            stripped = raw_txt.strip()
+            if o.get("isCompactSummary"):
+                # /compact 后自动生成的续接摘要：单独卡片展示，去掉夹带的 system-reminder 块
+                cleaned = _strip_injected(raw_txt).strip()
+                if cleaned:
+                    _track(track, len(items))
+                    items.append({
+                        "role": "assistant",
+                        "kind": "summary",
+                        "text": cleaned,
+                        "ts": ts,
+                    })
+                    return True
+                return plan_changed
+            if stripped.startswith("<command-name>") or stripped.startswith("<command-message>"):
+                cname = _xml_tag(stripped, "command-name") or _xml_tag(stripped, "command-message")
+                if cname:
+                    if not cname.startswith("/"):
+                        cname = "/" + cname
+                    cargs = _strip_injected(_xml_tag(stripped, "command-args")).strip()
+                    cmd_text = (cname + (" " + cargs if cargs else "")).strip()
+                    _track(track, len(items))
+                    items.append({"role": "user", "kind": "text", "text": cmd_text, "ts": ts})
+                    seen.pop(TURN_THINK_KEY, None)
+                    seen.pop(TURN_THINK_RAW, None)
+                    return True
+                return plan_changed
+            cleaned = _strip_injected(raw_txt).strip()
+            texts = [cleaned] if cleaned else []
+        elif texts:
+            cleaned = _strip_injected("\n".join(texts)).strip()
+            texts = [cleaned] if cleaned else []
         if not texts and not images:
-            return False
+            return plan_changed
         item = {
             "role": "user",
             "kind": "text",
@@ -758,6 +873,121 @@ def _consume_record(o, items, seen, track=None):
                     "files": files,
                     "ts": ts,
                 })
+                changed = True
+        elif bt == "tool_use" and b.get("name") == "ExitPlanMode":
+            inp = b.get("input") or {}
+            plan = inp.get("plan")
+            if not isinstance(plan, str) or not clean_ws(plan):
+                # 旧格式/缺 plan 字段时尝试读 planFilePath 指向的计划文件
+                pf = inp.get("planFilePath")
+                plan = ""
+                if isinstance(pf, str) and pf.lower().endswith(".md"):
+                    try:
+                        with open(pf, encoding="utf-8", errors="replace") as pfh:
+                            plan = pfh.read()
+                    except Exception:
+                        plan = ""
+            if isinstance(plan, str) and clean_ws(plan):
+                tid = b.get("id") or ""
+                key = (mid, bidx, "plan", tid)
+                shown, truncated = _cap_text(plan.strip(), MAX_PLAN_CHARS)
+                if key in seen:
+                    idx = seen[key]
+                    if items[idx].get("text") != shown:
+                        items[idx]["text"] = shown
+                        items[idx]["chars"] = len(plan)
+                        if truncated:
+                            items[idx]["truncated"] = True
+                        else:
+                            items[idx].pop("truncated", None)
+                        _track(track, idx)
+                        changed = True
+                else:
+                    idx = len(items)
+                    seen[key] = idx
+                    if tid:
+                        seen[PLAN_SEEN_PREFIX + tid] = idx
+                    _track(track, idx)
+                    it = {
+                        "role": "assistant",
+                        "kind": "plan",
+                        "text": shown,
+                        "ts": ts,
+                        "status": "pending",
+                        "chars": len(plan),
+                    }
+                    if truncated:
+                        it["truncated"] = True
+                    items.append(it)
+                    changed = True
+        elif bt == "tool_use" and b.get("name") in ("mcp__ccd_turn__update_plan", "TodoWrite"):
+            # 桌面端「任务清单」（ccd update_plan / TodoWrite）：渲染成勾选进度卡片；
+            # 同一份清单的后续更新（仅状态变化）原地替换最近一张卡片，不刷屏
+            inp = b.get("input") or {}
+            raw = inp.get("todos") if b.get("name") == "TodoWrite" else inp.get("items")
+            todos = []
+            if isinstance(raw, list):
+                for t in raw:
+                    if not isinstance(t, dict):
+                        continue
+                    c = t.get("content") or t.get("activeForm") or ""
+                    if not isinstance(c, str) or not clean_ws(c):
+                        continue
+                    st = t.get("status") or "pending"
+                    if st not in ("pending", "in_progress", "completed"):
+                        st = "pending"
+                    todos.append({"content": c.strip(), "status": st})
+            tid = b.get("id") or ""
+            key = (mid, bidx, "todo", tid)
+            if todos and key not in seen:
+                seen[key] = len(items)
+                last_idx = seen.get(LAST_TODO_KEY)
+                same = False
+                if (isinstance(last_idx, int) and 0 <= last_idx < len(items) and
+                        items[last_idx].get("kind") == "todo"):
+                    prev = items[last_idx].get("todos") or []
+                    same = ([x.get("content") for x in prev] == [x.get("content") for x in todos])
+                if same:
+                    prev = items[last_idx].get("todos") or []
+                    if ([x.get("status") for x in prev] != [x.get("status") for x in todos]) or len(prev) != len(todos):
+                        items[last_idx]["todos"] = todos
+                        _track(track, last_idx)
+                        changed = True
+                else:
+                    idx = len(items)
+                    seen[LAST_TODO_KEY] = idx
+                    _track(track, idx)
+                    items.append({
+                        "role": "assistant",
+                        "kind": "todo",
+                        "todos": todos,
+                        "ts": ts,
+                    })
+                    changed = True
+        elif bt == "tool_use" and b.get("name") == "mcp__ccd_turn__wrap_up":
+            # 桌面端每轮结束的「下一步」推荐框（recap + ask + 可点按钮）
+            inp = b.get("input") or {}
+            recap = inp.get("recap") if isinstance(inp.get("recap"), str) else ""
+            ask = inp.get("ask") if isinstance(inp.get("ask"), str) else ""
+            acts = []
+            for a in (inp.get("actions") or []):
+                if isinstance(a, dict) and isinstance(a.get("label"), str) and clean_ws(a.get("label")):
+                    acts.append({"label": a.get("label").strip(), "action": a.get("action") or ""})
+            tid = b.get("id") or ""
+            key = (mid, bidx, "wrapup", tid)
+            if (clean_ws(recap) or clean_ws(ask) or acts) and key not in seen:
+                seen[key] = len(items)
+                _track(track, len(items))
+                it = {
+                    "role": "assistant",
+                    "kind": "wrapup",
+                    "recap": recap.strip(),
+                    "actions": acts,
+                    "ts": ts,
+                }
+                if clean_ws(ask):
+                    it["ask"] = ask.strip()
+                items.append(it)
                 changed = True
         # other tool_use / tool_result / redacted_thinking blocks are not shown on the phone
     return changed

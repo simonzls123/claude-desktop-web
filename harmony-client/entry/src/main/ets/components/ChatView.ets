@@ -16,9 +16,11 @@ import {
   FileRef,
   ImgRef,
   Msg,
+  NextAction,
   PushHelloEvent,
   PushTranscriptEvent,
   SendResp,
+  TodoItem,
   TranscriptResp
 } from '../model/Models';
 import { MdBlock, MdSpan, parseMd } from '../util/Md';
@@ -33,11 +35,15 @@ import {
   C_CODE_BG,
   C_LINK,
   C_MUTED,
+  C_OK,
   C_PANEL,
   C_TAG_BG,
   C_TEXT,
   C_USER_INK
 } from '../util/Theme';
+
+const LONG_REPLY_CHARS: number = 600;
+const REPLY_PREVIEW_MAX: number = 700;
 
 @Component
 export struct ChatView {
@@ -63,6 +69,8 @@ export struct ChatView {
   private scroller: Scroller = new Scroller();
   private follow: boolean = true;
   private lastOffset: number = 0;
+  private distFromBottom: number = 0;
+  private listHeight: number = 600;
   private sse: SseClient | null = null;
   private pushOn: boolean = false;
   private pushGen: number = 0;
@@ -71,8 +79,12 @@ export struct ChatView {
   private lastSync: number = 0;
   private prefs: preferences.Preferences | null = null;
   private draftTimer: number = -1;
-  @State previewUrl: string = '';
+  @State previewImgs: string[] = [];
+  @State previewIdx: number = 0;
   @State pushBanner: boolean = false;
+  @State expandedReplies: string[] = [];
+  @State collapsedReplies: string[] = [];
+  @State showJump: boolean = false;
   @StorageProp('fgTick') @Watch('onWake') fgTick: number = 0;
   @StorageProp('netTick') @Watch('onWake') netTick: number = 0;
 
@@ -202,6 +214,44 @@ export struct ChatView {
     } catch (e) {
       promptAction.showToast({ message: '复制失败' });
     }
+  }
+
+  // 图片预览：收集当前会话里所有图片（用户发图 + SendUserFile 图片），支持左右滑动切换
+  private allImages(): string[] {
+    const out: string[] = [];
+    for (const m of this.msgs) {
+      for (const im of (m.images ?? [])) {
+        const u: string = Api.embedUrl(this.sid, im.ref);
+        if (!out.includes(u)) {
+          out.push(u);
+        }
+      }
+      for (const f of (m.files ?? [])) {
+        if (f.image) {
+          const u2: string = Api.fileUrl(this.sid, f.path);
+          if (!out.includes(u2)) {
+            out.push(u2);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  private openPreview(url: string): void {
+    const list: string[] = this.allImages();
+    let idx: number = list.indexOf(url);
+    if (idx < 0) {
+      list.push(url);
+      idx = list.length - 1;
+    }
+    this.previewIdx = idx;
+    this.previewImgs = list;
+  }
+
+  private closePreview(): void {
+    this.previewImgs = [];
+    this.previewIdx = 0;
   }
 
   private openExternal(uri: string, failMsg: string): void {
@@ -339,18 +389,34 @@ export struct ChatView {
       return;
     }
     this.follow = true;
+    this.showJump = false;
+    this.distFromBottom = 0;
     setTimeout(() => {
       this.scroller.scrollEdge(Edge.Bottom);
     }, 80);
   }
 
+  private jumpBottom(): void {
+    this.follow = true;
+    this.showJump = false;
+    this.distFromBottom = 0;
+    this.scroller.scrollEdge(Edge.Bottom);
+  }
+
   private onListScroll(scrollOffset: number): void {
-    // List.onScroll: 内容向上滚动为正值（看更新消息），向下（看更早消息）为负值
-    if (scrollOffset < -1) {
+    // List.onScroll 的 scrollOffset 是每帧滚动增量（vp）：正=看向更新内容，负=看向更早内容
+    if (scrollOffset < -0.5) {
       this.follow = false;
-    } else if (scrollOffset > 1) {
-      this.follow = true;
+      this.distFromBottom += -scrollOffset;
+    } else if (scrollOffset > 0.5) {
+      this.distFromBottom = Math.max(0, this.distFromBottom - scrollOffset);
+      if (this.distFromBottom <= 0.5) {
+        this.distFromBottom = 0;
+        this.follow = true;
+      }
     }
+    // 离开底部超过约一屏（列表可视高度）才显示「回到底部」
+    this.showJump = !this.follow && this.distFromBottom > this.listHeight;
   }
 
   async loadInitial(): Promise<void> {
@@ -525,6 +591,36 @@ export struct ChatView {
         extra += '附件 ' + files.length.toString() + ' 个';
       }
       promptAction.showToast({ message: extra.length > 0 ? '已发送（含' + extra + '）' : '已发送到桌面端' });
+      setTimeout(() => {
+        this.poll();
+      }, 350);
+      setTimeout(() => {
+        this.poll();
+      }, 1400);
+    } catch (e) {
+      this.pendingText = '';
+      promptAction.showToast({ message: '发送失败: ' + (e as Error).message });
+    } finally {
+      this.sending = false;
+    }
+  }
+
+  // 「下一步」推荐框里的按钮：把按钮文字作为用户回复直接发出
+  async sendQuick(text: string): Promise<void> {
+    const msg: string = text.trim();
+    if (this.sending || msg.length === 0) {
+      return;
+    }
+    this.sending = true;
+    this.pendingText = msg;
+    this.userCountAtSend = this.countUser();
+    this.scrollBottom(true);
+    try {
+      const res: SendResp = await Api.send(this.sid, msg, [], []);
+      if (!res.ok) {
+        throw new Error(res.error ?? '发送失败');
+      }
+      this.hideKeyboard();
       setTimeout(() => {
         this.poll();
       }, 350);
@@ -848,7 +944,7 @@ export struct ChatView {
             .backgroundColor(C_CODE_BG)
             .margin({ bottom: 6 })
             .onClick(() => {
-              this.previewUrl = Api.fileUrl(this.sid, f.path);
+              this.openPreview(Api.fileUrl(this.sid, f.path));
             })
         } else {
           Text('📄 ' + f.name)
@@ -875,7 +971,7 @@ export struct ChatView {
   }
 
   @Builder
-  userView(m: Msg) {
+  userView(m: Msg, idx: number) {
     Row() {
       Column() {
         if ((m.images ?? []).length > 0) {
@@ -888,16 +984,57 @@ export struct ChatView {
                 .borderRadius(10)
                 .margin({ right: 4, bottom: 4 })
                 .onClick(() => {
-                  this.previewUrl = Api.embedUrl(this.sid, im.ref);
+                  this.openPreview(Api.embedUrl(this.sid, im.ref));
                 })
             }, (im: ImgRef) => im.ref)
           }
         }
         if ((m.text ?? '').length > 0) {
-          Text(m.text ?? '')
-            .fontSize(15)
-            .fontColor(C_USER_INK)
-            .lineHeight(22)
+          if (!this.replyExpanded(m, idx)) {
+            Text(this.replyPreview(m.text ?? ''))
+              .fontSize(15)
+              .fontColor(C_USER_INK)
+              .lineHeight(22)
+              .maxLines(8)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .onClick(() => {
+                this.toggleReply(m, idx);
+              })
+            Row() {
+              Text('展开全文 · ' + (m.text ?? '').length.toString() + ' 字')
+                .fontSize(13)
+                .fontColor(C_USER_INK)
+                .fontWeight(FontWeight.Medium)
+                .opacity(0.9)
+            }
+            .alignSelf(ItemAlign.Stretch)
+            .justifyContent(FlexAlign.End)
+            .margin({ top: 6 })
+            .padding({ top: 6 })
+            .border({ width: { top: 1 }, color: '#55FFFFFF' })
+            .onClick(() => {
+              this.toggleReply(m, idx);
+            })
+          } else {
+            Text(m.text ?? '')
+              .fontSize(15)
+              .fontColor(C_USER_INK)
+              .lineHeight(22)
+            if (this.isLongReply(m)) {
+              Row() {
+                Text('收起 ▴')
+                  .fontSize(12.5)
+                  .fontColor(C_USER_INK)
+                  .opacity(0.8)
+              }
+              .alignSelf(ItemAlign.Stretch)
+              .justifyContent(FlexAlign.End)
+              .margin({ top: 4 })
+              .onClick(() => {
+                this.toggleReply(m, idx);
+              })
+            }
+          }
         }
       }
       .padding({ left: 12, right: 12, top: 8, bottom: 8 })
@@ -914,13 +1051,119 @@ export struct ChatView {
     .margin({ top: 3, bottom: 3 })
   }
 
+  // 长消息折叠：历史长消息（含超长用户消息、计划、压缩摘要）默认折叠（预览 + 手动展开），最新一条助手回复默认展开
+  private isLongReply(m: Msg): boolean {
+    return (m.kind === 'text' || m.kind === '' || m.kind === 'plan' || m.kind === 'summary') &&
+      (m.text ?? '').length >= LONG_REPLY_CHARS;
+  }
+
+  private replyId(m: Msg): string {
+    return (m.ts ?? '') + '|' + (m.text ?? '').length.toString();
+  }
+
+  private lastReplyIdx(): number {
+    for (let i = this.msgs.length - 1; i >= 0; i--) {
+      const m: Msg = this.msgs[i];
+      if (m.role === 'assistant' && (m.kind === 'text' || m.kind === 'plan')) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  private replyExpanded(m: Msg, i: number): boolean {
+    if (!this.isLongReply(m)) {
+      return true;
+    }
+    const id: string = this.replyId(m);
+    if (this.collapsedReplies.includes(id)) {
+      return false;
+    }
+    if (this.expandedReplies.includes(id)) {
+      return true;
+    }
+    if (m.role === 'user') {
+      return false;
+    }
+    return i === this.lastReplyIdx();
+  }
+
+  private toggleReply(m: Msg, i: number): void {
+    const id: string = this.replyId(m);
+    if (this.replyExpanded(m, i)) {
+      this.expandedReplies = this.expandedReplies.filter((x: string) => x !== id);
+      if (!this.collapsedReplies.includes(id)) {
+        this.collapsedReplies = this.collapsedReplies.concat([id]);
+      }
+    } else {
+      this.collapsedReplies = this.collapsedReplies.filter((x: string) => x !== id);
+      if (!this.expandedReplies.includes(id)) {
+        this.expandedReplies = this.expandedReplies.concat([id]);
+      }
+    }
+  }
+
+  private replyPreview(t: string): string {
+    let s: string = t.replace(/\r/g, '');
+    s = s.replace(/```[^\n]*\n?/g, '');
+    s = s.replace(/^#{1,6}\s+/gm, '');
+    s = s.replace(/^\s*[-*]\s+/gm, '• ');
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, '$1');
+    s = s.replace(/`([^`\n]+)`/g, '$1');
+    s = s.trim();
+    if (s.length > REPLY_PREVIEW_MAX) {
+      s = s.substring(0, REPLY_PREVIEW_MAX);
+    }
+    return s;
+  }
+
   @Builder
-  assistantView(m: Msg) {
+  assistantView(m: Msg, idx: number) {
     Row() {
       Column() {
-        ForEach(parseMd(m.text ?? ''), (b: MdBlock) => {
-          this.mdBlock(b)
-        }, (b: MdBlock, bi: number) => bi.toString() + '|' + b.kind + '|' + b.text.length.toString())
+        if (!this.replyExpanded(m, idx)) {
+          Text(this.replyPreview(m.text ?? ''))
+            .fontSize(15)
+            .fontColor(C_TEXT)
+            .lineHeight(23)
+            .maxLines(9)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .onClick(() => {
+              this.toggleReply(m, idx);
+            })
+          Row() {
+            Text('展开全文 · ' + (m.text ?? '').length.toString() + ' 字')
+              .fontSize(13)
+              .fontColor(C_ACCENT)
+              .fontWeight(FontWeight.Medium)
+          }
+          .alignSelf(ItemAlign.Stretch)
+          .justifyContent(FlexAlign.End)
+          .margin({ top: 6 })
+          .padding({ top: 6 })
+          .border({ width: { top: 1 }, color: C_BORDER })
+          .onClick(() => {
+            this.toggleReply(m, idx);
+          })
+        } else {
+          ForEach(parseMd(m.text ?? ''), (b: MdBlock) => {
+            this.mdBlock(b)
+          }, (b: MdBlock, bi: number) => bi.toString() + '|' + b.kind + '|' + b.text.length.toString())
+          if (this.isLongReply(m)) {
+            Row() {
+              Text('收起 ▴')
+                .fontSize(12.5)
+                .fontColor(C_MUTED)
+            }
+            .alignSelf(ItemAlign.Stretch)
+            .justifyContent(FlexAlign.End)
+            .margin({ top: 4 })
+            .padding({ top: 4 })
+            .onClick(() => {
+              this.toggleReply(m, idx);
+            })
+          }
+        }
       }
       .padding({ left: 12, right: 12, top: 8, bottom: 8 })
       .backgroundColor(C_BUBBLE_A)
@@ -935,6 +1178,341 @@ export struct ChatView {
     .width('100%')
     .justifyContent(FlexAlign.Start)
     .margin({ top: 3, bottom: 3 })
+  }
+
+  private planStatusText(st: string): string {
+    if (st === 'approved') {
+      return '✓ 已批准';
+    }
+    if (st === 'rejected') {
+      return '未采纳';
+    }
+    if (st === 'closed') {
+      return '已关闭';
+    }
+    return '待确认';
+  }
+
+  private planStatusColor(st: string): string {
+    if (st === 'approved') {
+      return C_OK;
+    }
+    if (st === 'rejected' || st === 'closed') {
+      return C_MUTED;
+    }
+    return C_BUSY;
+  }
+
+  @Builder
+  planView(m: Msg, idx: number) {
+    Row() {
+      Column() {
+        Row() {
+          Text('📋 计划')
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(C_TEXT)
+          Blank()
+          Text(this.planStatusText(m.status ?? 'pending'))
+            .fontSize(11)
+            .fontColor(this.planStatusColor(m.status ?? 'pending'))
+            .backgroundColor(C_TAG_BG)
+            .borderRadius(8)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+        }
+        .alignSelf(ItemAlign.Stretch)
+        .alignItems(VerticalAlign.Center)
+        .margin({ bottom: 6 })
+        if (!this.replyExpanded(m, idx)) {
+          Text(this.replyPreview(m.text ?? ''))
+            .fontSize(14)
+            .fontColor(C_TEXT)
+            .lineHeight(22)
+            .maxLines(8)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .onClick(() => {
+              this.toggleReply(m, idx);
+            })
+          Row() {
+            Text('展开全文 · ' + (m.text ?? '').length.toString() + ' 字')
+              .fontSize(13)
+              .fontColor(C_ACCENT)
+              .fontWeight(FontWeight.Medium)
+          }
+          .alignSelf(ItemAlign.Stretch)
+          .justifyContent(FlexAlign.End)
+          .margin({ top: 6 })
+          .padding({ top: 6 })
+          .border({ width: { top: 1 }, color: C_BORDER })
+          .onClick(() => {
+            this.toggleReply(m, idx);
+          })
+        } else {
+          ForEach(parseMd(m.text ?? ''), (b: MdBlock) => {
+            this.mdBlock(b)
+          }, (b: MdBlock, bi: number) => bi.toString() + '|' + b.kind + '|' + b.text.length.toString())
+          if (this.isLongReply(m)) {
+            Row() {
+              Text('收起 ▴')
+                .fontSize(12.5)
+                .fontColor(C_MUTED)
+            }
+            .alignSelf(ItemAlign.Stretch)
+            .justifyContent(FlexAlign.End)
+            .margin({ top: 4 })
+            .padding({ top: 4 })
+            .border({ width: { top: 1 }, color: C_BORDER })
+            .onClick(() => {
+              this.toggleReply(m, idx);
+            })
+          }
+        }
+      }
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+      .backgroundColor(C_PANEL)
+      .borderRadius(14)
+      .border({ width: 1, color: C_ACCENT, style: BorderStyle.Dashed })
+      .alignItems(HorizontalAlign.Start)
+      .constraintSize({ maxWidth: '94%' })
+      .gesture(LongPressGesture().onAction(() => {
+        this.copyText(m.text ?? '');
+      }))
+    }
+    .width('100%')
+    .justifyContent(FlexAlign.Start)
+    .margin({ top: 4, bottom: 4 })
+  }
+
+  private todoSig(m: Msg): string {
+    let s: string = '';
+    for (const t of (m.todos ?? [])) {
+      s += t.status.charAt(0);
+    }
+    return (m.todos ?? []).length.toString() + ':' + s;
+  }
+
+  private todoDone(m: Msg): number {
+    let c: number = 0;
+    for (const t of (m.todos ?? [])) {
+      if (t.status === 'completed') {
+        c++;
+      }
+    }
+    return c;
+  }
+
+  private todoMark(st: string): string {
+    if (st === 'completed') {
+      return '✓';
+    }
+    if (st === 'in_progress') {
+      return '◐';
+    }
+    return '○';
+  }
+
+  private todoMarkColor(st: string): string {
+    if (st === 'completed') {
+      return C_OK;
+    }
+    if (st === 'in_progress') {
+      return C_ACCENT;
+    }
+    return C_MUTED;
+  }
+
+  @Builder
+  todoView(m: Msg) {
+    Row() {
+      Column() {
+        Row() {
+          Text('☑ 任务清单')
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(C_TEXT)
+          Blank()
+          Text('已完成 ' + this.todoDone(m).toString() + '/' + (m.todos ?? []).length.toString())
+            .fontSize(11)
+            .fontColor(C_MUTED)
+            .backgroundColor(C_TAG_BG)
+            .borderRadius(8)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+        }
+        .alignSelf(ItemAlign.Stretch)
+        .alignItems(VerticalAlign.Center)
+        .margin({ bottom: 6 })
+        ForEach(m.todos ?? [], (t: TodoItem, ti: number) => {
+          Row() {
+            Text(this.todoMark(t.status))
+              .fontSize(13)
+              .fontColor(this.todoMarkColor(t.status))
+              .width(20)
+              .textAlign(TextAlign.Center)
+              .margin({ top: 1 })
+            Text(t.content)
+              .fontSize(13.5)
+              .lineHeight(20)
+              .fontColor(t.status === 'completed' ? C_MUTED : C_TEXT)
+              .fontWeight(t.status === 'in_progress' ? FontWeight.Medium : FontWeight.Normal)
+              .layoutWeight(1)
+          }
+          .alignSelf(ItemAlign.Stretch)
+          .alignItems(VerticalAlign.Top)
+          .margin({ top: 3, bottom: 3 })
+        }, (t: TodoItem, ti: number) => ti.toString() + '|' + t.status + '|' + t.content)
+      }
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+      .backgroundColor(C_PANEL)
+      .borderRadius(14)
+      .border({ width: 1, color: C_BORDER })
+      .alignItems(HorizontalAlign.Start)
+      .constraintSize({ maxWidth: '94%' })
+      .gesture(LongPressGesture().onAction(() => {
+        let s: string = '';
+        for (const t of (m.todos ?? [])) {
+          s += (t.status === 'completed' ? '[x] ' : (t.status === 'in_progress' ? '[~] ' : '[ ] ')) + t.content + '\n';
+        }
+        this.copyText(s);
+      }))
+    }
+    .width('100%')
+    .justifyContent(FlexAlign.Start)
+    .margin({ top: 4, bottom: 4 })
+  }
+
+  @Builder
+  summaryView(m: Msg, idx: number) {
+    Row() {
+      Column() {
+        Row() {
+          Text('📦 上下文压缩摘要')
+            .fontSize(13)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(C_MUTED)
+          Blank()
+          Text('系统生成')
+            .fontSize(11)
+            .fontColor(C_MUTED)
+            .backgroundColor(C_TAG_BG)
+            .borderRadius(8)
+            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+        }
+        .alignSelf(ItemAlign.Stretch)
+        .alignItems(VerticalAlign.Center)
+        .margin({ bottom: 6 })
+        if (!this.replyExpanded(m, idx)) {
+          Text(this.replyPreview(m.text ?? ''))
+            .fontSize(13.5)
+            .fontColor(C_MUTED)
+            .lineHeight(21)
+            .maxLines(8)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .onClick(() => {
+              this.toggleReply(m, idx);
+            })
+          Row() {
+            Text('展开全文 · ' + (m.text ?? '').length.toString() + ' 字')
+              .fontSize(13)
+              .fontColor(C_ACCENT)
+              .fontWeight(FontWeight.Medium)
+          }
+          .alignSelf(ItemAlign.Stretch)
+          .justifyContent(FlexAlign.End)
+          .margin({ top: 6 })
+          .padding({ top: 6 })
+          .border({ width: { top: 1 }, color: C_BORDER })
+          .onClick(() => {
+            this.toggleReply(m, idx);
+          })
+        } else {
+          ForEach(parseMd(m.text ?? ''), (b: MdBlock) => {
+            this.mdBlock(b)
+          }, (b: MdBlock, bi: number) => bi.toString() + '|' + b.kind + '|' + b.text.length.toString())
+          Row() {
+            Text('收起 ▴')
+              .fontSize(12.5)
+              .fontColor(C_MUTED)
+          }
+          .alignSelf(ItemAlign.Stretch)
+          .justifyContent(FlexAlign.End)
+          .margin({ top: 4 })
+          .padding({ top: 4 })
+          .border({ width: { top: 1 }, color: C_BORDER })
+          .onClick(() => {
+            this.toggleReply(m, idx);
+          })
+        }
+      }
+      .padding({ left: 12, right: 12, top: 10, bottom: 10 })
+      .backgroundColor(C_CODE_BG)
+      .borderRadius(14)
+      .border({ width: 1, color: C_BORDER })
+      .alignItems(HorizontalAlign.Start)
+      .constraintSize({ maxWidth: '94%' })
+      .gesture(LongPressGesture().onAction(() => {
+        this.copyText(m.text ?? '');
+      }))
+    }
+    .width('100%')
+    .justifyContent(FlexAlign.Start)
+    .margin({ top: 4, bottom: 4 })
+  }
+
+  @Builder
+  wrapupView(m: Msg) {
+    Row() {
+      Column() {
+        Text('下一步')
+          .fontSize(12.5)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(C_MUTED)
+          .alignSelf(ItemAlign.Start)
+        if ((m.recap ?? '').length > 0) {
+          Text(m.recap ?? '')
+            .fontSize(13.5)
+            .fontColor(C_TEXT)
+            .lineHeight(21)
+            .margin({ top: 4 })
+        }
+        if ((m.ask ?? '').length > 0) {
+          Text(m.ask ?? '')
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(C_TEXT)
+            .lineHeight(21)
+            .margin({ top: 6 })
+        }
+        if ((m.actions ?? []).length > 0) {
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach(m.actions ?? [], (a: NextAction, ai: number) => {
+              Button(a.label)
+                .fontSize(13)
+                .height(32)
+                .backgroundColor(ai === 0 ? C_ACCENT : Color.Transparent)
+                .fontColor(ai === 0 ? C_USER_INK : C_ACCENT)
+                .border({ width: 1, color: C_ACCENT })
+                .borderRadius(16)
+                .margin({ right: 8, top: 8 })
+                .enabled(!this.sending)
+                .onClick(() => {
+                  this.sendQuick(a.label);
+                })
+            }, (a: NextAction, ai: number) => ai.toString() + '|' + a.label)
+          }
+          .alignSelf(ItemAlign.Stretch)
+          .margin({ top: 2 })
+        }
+      }
+      .padding({ left: 12, right: 12, top: 10, bottom: 12 })
+      .backgroundColor(C_PANEL)
+      .borderRadius(14)
+      .border({ width: 1, color: C_BORDER })
+      .alignItems(HorizontalAlign.Start)
+      .constraintSize({ maxWidth: '94%' })
+    }
+    .width('100%')
+    .justifyContent(FlexAlign.Start)
+    .margin({ top: 4, bottom: 4 })
   }
 
   private async loadEarlier(): Promise<void> {
@@ -956,9 +1534,17 @@ export struct ChatView {
   }
 
   @Builder
-  msgItem(m: Msg) {
+  msgItem(m: Msg, idx: number) {
     if (m.kind === 'thinking') {
       ThinkBlock({ msgs: $msgs, ts: m.ts ?? '' })
+    } else if (m.kind === 'plan') {
+      this.planView(m, idx)
+    } else if (m.kind === 'todo') {
+      this.todoView(m)
+    } else if (m.kind === 'summary') {
+      this.summaryView(m, idx)
+    } else if (m.kind === 'wrapup') {
+      this.wrapupView(m)
     } else if (m.kind === 'files') {
       Row() {
         this.filesView(m)
@@ -967,9 +1553,9 @@ export struct ChatView {
       .justifyContent(FlexAlign.Start)
       .margin({ top: 3, bottom: 3 })
     } else if (m.role === 'user') {
-      this.userView(m)
+      this.userView(m, idx)
     } else {
-      this.assistantView(m)
+      this.assistantView(m, idx)
     }
   }
 
@@ -1037,13 +1623,18 @@ export struct ChatView {
               .margin({ top: 4, bottom: 8 })
             }
           }
-          ForEach(this.msgs, (m: Msg) => {
+          ForEach(this.msgs, (m: Msg, i: number) => {
             ListItem() {
-              this.msgItem(m)
+              this.msgItem(m, i)
             }
           }, (m: Msg, i: number) => m.kind === 'thinking' ? 'th|' + (m.ts ?? '') :
             i.toString() + '|' + m.role + '|' + m.kind + '|' +
-            (m.text ?? '').substring(0, 24) + '|' + (m.text ?? '').length.toString())
+            (m.text ?? '').substring(0, 24) + '|' + (m.text ?? '').length.toString() +
+            ((m.role === 'assistant' || m.role === 'user') &&
+              (m.kind === 'text' || m.kind === 'plan' || m.kind === 'summary') ?
+              (this.replyExpanded(m, i) ? '|e' : '|c') : '') +
+            (m.kind === 'plan' ? '|' + (m.status ?? '') : '') +
+            (m.kind === 'todo' ? '|' + this.todoSig(m) : ''))
           if (this.pendingText.length > 0) {
             ListItem() {
               Row() {
@@ -1082,8 +1673,16 @@ export struct ChatView {
         .onScroll((scrollOffset: number, scrollState: ScrollState) => {
           this.onListScroll(scrollOffset);
         })
+        .onAreaChange((oldValue: Area, newValue: Area) => {
+          const h: number = Number(newValue.height);
+          if (h > 0) {
+            this.listHeight = h;
+          }
+        })
         .onReachEnd(() => {
           this.follow = true;
+          this.showJump = false;
+          this.distFromBottom = 0;
         })
       }
 
@@ -1212,19 +1811,74 @@ export struct ChatView {
     .height('100%')
     .backgroundColor(C_BG)
 
-      if (this.previewUrl.length > 0) {
-        Column() {
-          Image(this.previewUrl)
-            .width('100%')
-            .height('100%')
-            .objectFit(ImageFit.Contain)
+      if (this.showJump && !this.loading) {
+        Row() {
+          Text('↓ 回到底部')
+            .fontSize(13)
+            .fontColor(C_ACCENT)
+            .fontWeight(FontWeight.Medium)
+            .padding({ left: 13, right: 13, top: 8, bottom: 8 })
+            .backgroundColor(C_PANEL)
+            .borderRadius(19)
+            .border({ width: 1, color: C_BORDER })
+            .shadow({ radius: 8, color: '#22000000', offsetY: 2 })
+            .onClick(() => {
+              this.jumpBottom();
+            })
+        }
+        .position({ right: 14, bottom: 72 })
+      }
+
+      if (this.previewImgs.length > 0) {
+        Stack({ alignContent: Alignment.Top }) {
+          Swiper() {
+            ForEach(this.previewImgs, (u: string, pi: number) => {
+              Image(u)
+                .width('100%')
+                .height('100%')
+                .objectFit(ImageFit.Contain)
+                .onClick(() => {
+                  this.closePreview();
+                })
+            }, (u: string, pi: number) => pi.toString() + '|' + u)
+          }
+          .index(this.previewIdx)
+          .loop(false)
+          .indicator(this.previewImgs.length > 1)
+          .indicatorStyle({ color: '#88FFFFFF', selectedColor: '#FFFFFFFF' })
+          .onChange((i: number) => {
+            this.previewIdx = i;
+          })
+          .width('100%')
+          .height('100%')
+
+          Row() {
+            Text('✕')
+              .fontSize(16)
+              .fontColor('#FFFFFF')
+              .width(36)
+              .height(36)
+              .textAlign(TextAlign.Center)
+              .backgroundColor('#55000000')
+              .borderRadius(18)
+              .onClick(() => {
+                this.closePreview();
+              })
+            Blank()
+            Text((this.previewIdx + 1).toString() + ' / ' + this.previewImgs.length.toString())
+              .fontSize(13)
+              .fontColor('#FFFFFF')
+              .backgroundColor('#55000000')
+              .borderRadius(12)
+              .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+          }
+          .width('100%')
+          .padding({ left: 12, right: 14, top: 12 })
+          .alignItems(VerticalAlign.Center)
         }
         .width('100%')
         .height('100%')
         .backgroundColor('#E6000000')
-        .onClick(() => {
-          this.previewUrl = '';
-        })
       }
     }
     .width('100%')

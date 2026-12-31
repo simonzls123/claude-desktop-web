@@ -62,6 +62,16 @@ export interface SharePayload {
   uris: string[];
 }
 
+export interface TodoItem {
+  content: string;
+  status: string;
+}
+
+export interface NextAction {
+  label: string;
+  action?: string;
+}
+
 export interface Msg {
   role: string;
   kind: string;
@@ -73,6 +83,11 @@ export interface Msg {
   chars?: number;
   truncated?: boolean;
   parts?: number;
+  status?: string;
+  todos?: TodoItem[];
+  recap?: string;
+  ask?: string;
+  actions?: NextAction[];
 }
 
 export interface SessionMeta {
