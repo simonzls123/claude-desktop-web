@@ -1,0 +1,102 @@
+import { notificationManager } from '@kit.NotificationKit';
+import { common, wantAgent, WantAgent, Want } from '@kit.AbilityKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+
+const NOTIFY_BUNDLE: string = 'com.juzika.claudedesktop';
+
+// 本地通知：任务完成 / 出现审批按钮时提醒；点击通知打开 App 并直达对应会话（WantAgent parameters: sid/title）。
+export class Notify {
+  static enabled: boolean = true;
+  static lastActionsKey: string = '';
+
+  static async ensurePermission(ctx: common.UIAbilityContext): Promise<boolean> {
+    try {
+      const ok: boolean = await notificationManager.isNotificationEnabled();
+      if (ok) {
+        return true;
+      }
+      await notificationManager.requestEnableNotification(ctx);
+      return await notificationManager.isNotificationEnabled();
+    } catch (e) {
+      hilog.warn(0x0000, 'CDW', 'notify permission request failed: %{public}s', JSON.stringify(e));
+      return false;
+    }
+  }
+
+  static async publish(id: number, title: string, text: string, sid: string, sessionTitle: string): Promise<void> {
+    try {
+      const params: Record<string, Object> = { 'sid': sid, 'title': sessionTitle };
+      const want: Want = {
+        bundleName: NOTIFY_BUNDLE,
+        abilityName: 'EntryAbility',
+        parameters: params
+      };
+      const info: wantAgent.WantAgentInfo = {
+        wants: [want],
+        operationType: wantAgent.OperationType.START_ABILITY,
+        requestCode: 100,
+        wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+      };
+      const agent: WantAgent = await wantAgent.getWantAgent(info);
+      const content: notificationManager.NotificationContent = {
+        notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+        normal: {
+          title: title,
+          text: text,
+          additionalText: sessionTitle
+        }
+      };
+      const req: notificationManager.NotificationRequest = {
+        id: id,
+        content: content,
+        wantAgent: agent,
+        tapDismissed: true
+      };
+      await notificationManager.publish(req);
+    } catch (e) {
+      hilog.warn(0x0000, 'CDW', 'notify publish failed: %{public}s', JSON.stringify(e));
+    }
+  }
+
+  private static hashNum(s: string): number {
+    let h: number = 0;
+    for (let i: number = 0; i < s.length; i++) {
+      h = (h * 31 + s.charCodeAt(i)) % 100000;
+    }
+    return h < 0 ? -h : h;
+  }
+
+  // 会话从 working 变为完成时调用（由布局状态变化触发，每次转换只调用一次）
+  static notifyDone(sid: string, title: string): void {
+    if (!Notify.enabled || sid.length === 0) {
+      return;
+    }
+    const nid: number = 1000 + (Notify.hashNum(sid) % 8000);
+    const t: string = title.length > 0 ? title : '会话';
+    Notify.publish(nid, 'Claude 任务已完成', t + ' · 点击查看结果', sid, t);
+  }
+
+  // 审批按钮（Allow/Deny 等）出现时提醒；按钮集合变化才再次提醒，清空后重置
+  static notifyActions(acts: string[], sid: string, title: string): void {
+    if (!Notify.enabled) {
+      return;
+    }
+    if (acts.length === 0) {
+      Notify.lastActionsKey = '';
+      return;
+    }
+    const key: string = sid + '|' + acts.join('|');
+    if (Notify.lastActionsKey === key) {
+      return;
+    }
+    Notify.lastActionsKey = key;
+    const nid: number = 9000 + (Notify.hashNum(sid.length > 0 ? sid : 'active') % 900);
+    const t: string = title.length > 0 ? title : '当前会话';
+    Notify.publish(nid, 'Claude 需要你的确认', acts.join(' / '), sid, t);
+  }
+
+  static async test(ctx: common.UIAbilityContext): Promise<void> {
+    await Notify.ensurePermission(ctx);
+    await Notify.publish(9999, 'Claude 桌面', '测试通知：通知功能正常', '', '');
+  }
+}

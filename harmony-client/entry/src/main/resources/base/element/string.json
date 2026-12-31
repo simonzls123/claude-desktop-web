@@ -11,6 +11,22 @@
     {
       "name": "EntryAbility_label",
       "value": "Claude 桌面"
+    },
+    {
+      "name": "widget_display_name",
+      "value": "Claude 桌面"
+    },
+    {
+      "name": "widget_desc",
+      "value": "查看进行中的 Claude 任务，点击直达会话"
+    },
+    {
+      "name": "EntryFormAbility_label",
+      "value": "Claude 桌面卡片"
+    },
+    {
+      "name": "EntryFormAbility_desc",
+      "value": "显示进行中任务并可刷新"
     }
   ]
 }

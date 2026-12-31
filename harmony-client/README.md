@@ -58,6 +58,9 @@ harmony-client/
 ## 说明
 
 - 发送/停止/新建/审批/发图走的都是桥的接口，桌面端锁屏时纯文字发送会自动走 UIA 兜底（发图仍需电脑解锁）。
+- 本地通知（`util/Notify.ets`）：首次启动申请通知权限；会话从「工作中」变为完成、或出现审批按钮（Allow/Deny 等）时发系统通知（同一会话完成只提醒一次；正在看该会话时不打扰）。点通知通过 WantAgent 带 `sid`/`title` 拉起 `EntryAbility`（onCreate/onNewWant 写入 AppStorage `openSid/openTick`），Index 自动切到该会话。设置页有「任务完成 / 需要审批时通知」开关和「发送测试通知」按钮。注意：这是本地通知，依赖 App 进程存活（前台或短时后台）；锁屏长时间后台的实时推送属于 Push Kit 范畴，未做。
+- 服务卡片（`entryformability/EntryFormAbility.ets` + `widget/pages/WidgetCard.ets` + `resources/base/profile/form_config.json`，2*2 与 4*4）：显示「进行中 N / 空闲」和最新进行中（或最近）会话标题；App 收到会话推送时通过 `util/Widget.ets` 用 `formProvider.updateForm` 刷新已添加的卡片，并把最近数据缓存到 prefs `card_cache`；卡片上的「刷新」按钮发 message 事件，由 FormExtensionAbility 读 prefs 里的服务器地址与凭据直接请求 `/api/sessions` 刷新（失败显示未连接/未配置）；点卡片通过 router 事件带 `sid`/`title` 打开 App 直达会话。在桌面长按 → 服务卡片/卡片 里添加「Claude 桌面」。
+- 图标：AppScope `app_icon.png`、entry 分层图标 `foreground.png`/`background.png`、启动页 `startIcon.png` 均为浅色系（奶油底 #FDFBF7→#F2ECE1 + 橙色 #D67452→#BE5838 对话气泡 + 白色 C）。
 - 稳定性与体验：`EntryAbility` 监听前后台（`fgTick`）与网络变化（`netTick`，需 `ohos.permission.GET_NETWORK_INFO`），页面据此立即重建 SSE 并补拉；`Push.ets` 带 30s 心跳看门狗；`Api.ets` 对 GET 失败自动重试一次、`/api/send` 读超时 180s、错误信息分类（超时/解析/无法连接/429…）；`util/Diag.ets` 记录推送/同步状态与最近事件，设置页底部「连接诊断」可查看并长按复制。会话体验：按会话保存草稿（prefs `draft_<sid>`）、多行 `TextArea` 输入、会话列表 `Refresh` 下拉刷新、分组/子会话折叠状态持久化（prefs `closedGroups`/`openNodes`）、消息气泡长按复制、图片点击全屏预览（点任意处关闭）、附件点击用系统打开、推送断开时聊天页顶部显示「推送重连中，暂用轮询」提示。
 - **同步模式**：前台使用 SSE 推送（`GET /api/events`，`model/Push.ets` 用 `http.requestInStream` 流式解析）：聊天页订阅该会话 transcript 增量，列表页订阅会话/状态变化；推送断开或不可用时自动回退到原有轮询（聊天 900ms、列表 5s），推送在线时仅保留 20s/30s 低频安全轮询；审批按钮仍为 2.2s 轮询。断线重连后通过 `/api/transcript?after=` 与 `/api/sessions` 补齐。后台推送仍需华为 Push（未接）。
 - **thinking 过程块**：服务端把同一 assistant 回合的多个 thinking 合并为一条（超长截断保留首尾，≤ 约 3k 字）。App 的 `ThinkBlock` 默认折叠为单行：「▸ 思考过程 + 最新思考内容末尾预览（按宽度自适应一屏）」，随推送实时刷新；点击展开全文（内部滚动、默认跟随到底部看最新；上滑阅读历史时不强制拉回，回到底部恢复跟随；长按可选/复制文本），再点标题收起；列表 key 稳定（按消息时间戳）不因文本增长重建、展开状态与滚动位置保持。

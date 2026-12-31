@@ -9,6 +9,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { Api } from '../model/Api';
 import { SseClient } from '../model/Push';
 import { Diag } from '../util/Diag';
+import { Notify } from '../util/Notify';
 import {
   AttachFile,
   FileRef,
@@ -457,6 +458,7 @@ export struct ChatView {
 
   async pollActions(): Promise<void> {
     if (this.status !== 'working') {
+      Notify.notifyActions([], '', '');
       if (this.actions.length > 0) {
         this.actions = [];
       }
@@ -465,6 +467,7 @@ export struct ChatView {
     try {
       const data = await Api.getActions();
       const acts: string[] = data.actions ?? [];
+      Notify.notifyActions(acts, this.sid, this.title);
       if (JSON.stringify(acts) !== JSON.stringify(this.actions)) {
         this.actions = acts;
       }

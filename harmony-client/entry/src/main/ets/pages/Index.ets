@@ -1,4 +1,5 @@
 import { preferences } from '@kit.ArkData';
+import { common } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { Api } from '../model/Api';
@@ -17,10 +18,17 @@ import { DevWebView } from '../components/DevWebView';
 import { SessionList } from '../components/SessionList';
 import { C_ACCENT, C_BG, C_BORDER, C_CODE_BG, C_MUTED, C_PANEL, C_TEXT, C_USER_INK } from '../util/Theme';
 import { Diag } from '../util/Diag';
+import { Notify } from '../util/Notify';
+import { Widget } from '../util/Widget';
 
 const DEFAULT_BASE: string = 'http://192.168.1.100:8787';
 const DEFAULT_TOKEN: string = '';
 const DEFAULT_KEY: string = '';
+
+interface TopWork {
+  sid: string;
+  title: string;
+}
 
 @Entry
 @Component
@@ -53,8 +61,138 @@ struct Index {
   private pushTimer: number = -1;
   private lastSync: number = 0;
   @State diagText: string = '';
+  @State notifyOn: boolean = true;
   @StorageProp('fgTick') @Watch('onWake') fgTick: number = 0;
   @StorageProp('netTick') @Watch('onWake') netTick: number = 0;
+  @StorageProp('openTick') @Watch('onOpenTick') openTick: number = 0;
+
+  // 点通知/服务卡片：切到对应会话
+  onOpenTick(): void {
+    this.consumePendingOpen();
+  }
+
+  private consumePendingOpen(): void {
+    const sid: string = AppStorage.get<string>('openSid') ?? '';
+    if (sid.length === 0) {
+      return;
+    }
+    const title: string = AppStorage.get<string>('openTitle') ?? '';
+    AppStorage.setOrCreate('openSid', '');
+    AppStorage.setOrCreate('openTitle', '');
+    this.markOpened(sid);
+    this.currentSid = sid;
+    this.currentTitle = title.length > 0 ? title : '会话';
+    this.view = 'chat';
+  }
+
+  private async askNotifyOnce(): Promise<void> {
+    if (!Notify.enabled || this.prefs === null) {
+      return;
+    }
+    try {
+      const asked: string = this.prefs.getSync('notifyAsked', '0') as string;
+      if (asked === '1') {
+        return;
+      }
+      this.prefs.putSync('notifyAsked', '1');
+      this.prefs.flush();
+    } catch (e) {
+      return;
+    }
+    const ok: boolean = await Notify.ensurePermission(getContext(this) as common.UIAbilityContext);
+    Diag.note(ok ? '通知权限已开启' : '通知权限未开启（可在设置里重新申请）');
+  }
+
+  private setNotifyOn(isOn: boolean): void {
+    this.notifyOn = isOn;
+    Notify.enabled = isOn;
+    if (this.prefs !== null) {
+      try {
+        this.prefs.putSync('notifyOn', isOn ? '1' : '0');
+        this.prefs.flush();
+      } catch (e) {
+        // 忽略
+      }
+    }
+    if (isOn) {
+      Notify.ensurePermission(getContext(this) as common.UIAbilityContext).then((ok: boolean) => {
+        Diag.note(ok ? '通知权限已开启' : '通知权限未开启');
+      });
+    }
+  }
+
+  private async testNotify(): Promise<void> {
+    const ok: boolean = await Notify.ensurePermission(getContext(this) as common.UIAbilityContext);
+    if (!ok) {
+      promptAction.showToast({ message: '通知权限未开启，请在系统设置中允许通知' });
+      return;
+    }
+    await Notify.test(getContext(this) as common.UIAbilityContext);
+    promptAction.showToast({ message: '已发送测试通知' });
+  }
+
+  private collectRoots(): SessionNode[] {
+    const stack: SessionNode[] = [];
+    for (const sec of this.layout) {
+      if (sec.kind === 'sessions') {
+        for (const w of (sec.workspaces ?? [])) {
+          for (const n of w.sessions) {
+            stack.push(n);
+          }
+        }
+      } else {
+        for (const n of (sec.sessions ?? [])) {
+          stack.push(n);
+        }
+      }
+    }
+    return stack;
+  }
+
+  private findTitleById(id: string): string {
+    const stack: SessionNode[] = this.collectRoots();
+    while (stack.length > 0) {
+      const n: SessionNode = stack.pop() as SessionNode;
+      if (n.id === id) {
+        return n.title;
+      }
+      for (const c of n.children) {
+        stack.push(c);
+      }
+    }
+    return '';
+  }
+
+  private firstWorking(): TopWork {
+    const stack: SessionNode[] = this.collectRoots();
+    while (stack.length > 0) {
+      const n: SessionNode = stack.pop() as SessionNode;
+      if (n.status === 'working') {
+        const w: TopWork = { sid: n.id, title: n.title };
+        return w;
+      }
+      for (const c of n.children) {
+        stack.push(c);
+      }
+    }
+    const none: TopWork = { sid: '', title: '' };
+    return none;
+  }
+
+  private async checkApprovals(): Promise<void> {
+    const w: TopWork = this.firstWorking();
+    if (w.sid.length === 0) {
+      Notify.notifyActions([], '', '');
+      return;
+    }
+    try {
+      const data = await Api.getActions();
+      const acts: string[] = data.actions ?? [];
+      Notify.notifyActions(acts, w.sid, w.title);
+    } catch (e) {
+      // 忽略
+    }
+  }
 
   // 回前台 / 网络变化：立即重建 SSE 推送并补拉一次，避免半开连接一直靠轮询兜底
   onWake(): void {
@@ -171,6 +309,7 @@ struct Index {
       this.lastSync = Date.now();
       Diag.lastListSyncAt = this.lastSync;
       this.trackStatus(this.layout);
+      Widget.refreshAll(getContext(this) as common.Context, this.layout);
       return;
     }
     if (ev === 'resync') {
@@ -216,6 +355,14 @@ struct Index {
       } catch (e) {
         this.devPortInput = '5173';
       }
+      this.notifyOn = true;
+      try {
+        const no: string = this.prefs.getSync('notifyOn', '1') as string;
+        this.notifyOn = no !== '0';
+      } catch (e) {
+        this.notifyOn = true;
+      }
+      Notify.enabled = this.notifyOn;
       Api.base = this.baseInput;
       Api.token = this.tokenInput;
       Api.key = this.keyInput;
@@ -235,11 +382,16 @@ struct Index {
       }
       this.view = 'list';
       this.lastSync = Date.now();
+      this.consumePendingOpen();
       this.loadLayout();
       this.startPush();
+      this.askNotifyOnce();
       this.listTimer = setInterval(() => {
         if (this.view === 'settings' || this.view === 'devweb') {
           return;
+        }
+        if (this.view !== 'chat') {
+          this.checkApprovals();
         }
         if (!this.pushOn) {
           // 推送不可用：保持原有 5s 轮询兜底
@@ -264,6 +416,7 @@ struct Index {
       this.lastSync = Date.now();
       Diag.lastListSyncAt = this.lastSync;
       this.trackStatus(this.layout);
+      Widget.refreshAll(getContext(this) as common.Context, this.layout);
     } catch (e) {
       this.hint = '连接失败: ' + (e as Error).message;
     }
@@ -301,9 +454,11 @@ struct Index {
     this.collectStatuses(layout, working, existing);
     const now: number = Date.now();
     let done: DoneInfo[] = [];
+    const newlyDone: string[] = [];
     for (const id of this.prevWorking) {
       if (!working.includes(id) && existing.includes(id)) {
         done.push({ id: id, at: now });
+        newlyDone.push(id);
       }
     }
     for (const d of this.doneList) {
@@ -330,6 +485,15 @@ struct Index {
     this.prevWorking = working;
     this.prevWorkingJson = wj;
     this.doneList = done;
+    if (newlyDone.length > 0) {
+      for (const id of newlyDone) {
+        if (this.view === 'chat' && this.currentSid === id) {
+          continue;
+        }
+        const t: string = this.findTitleById(id);
+        Notify.notifyDone(id, t);
+      }
+    }
   }
 
   private markOpened(sid: string): void {
@@ -610,6 +774,35 @@ struct Index {
           .width('100%')
           .margin({ top: 8 })
           .lineHeight(18)
+        Text('通知')
+          .fontSize(13)
+          .fontColor(C_MUTED)
+          .width('100%')
+          .margin({ top: 26, bottom: 6 })
+        Row() {
+          Text('任务完成 / 需要审批时通知')
+            .fontSize(14)
+            .fontColor(C_TEXT)
+            .layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.notifyOn })
+            .selectedColor(C_ACCENT)
+            .onChange((isOn: boolean) => {
+              this.setNotifyOn(isOn);
+            })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        Button('发送测试通知')
+          .fontSize(13)
+          .height(34)
+          .borderRadius(17)
+          .margin({ top: 8 })
+          .backgroundColor(C_PANEL)
+          .fontColor(C_TEXT)
+          .border({ width: 1, color: C_BORDER })
+          .onClick(() => {
+            this.testNotify();
+          })
         Text('连接诊断（长按可复制）')
           .fontSize(13)
           .fontColor(C_MUTED)
