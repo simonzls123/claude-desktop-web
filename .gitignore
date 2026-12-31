@@ -33,3 +33,6 @@
 *.p7b
 *.csr
 *.pem
+
+# 手机端定时任务助手会话 id（本机状态）
+schedules_helper.json

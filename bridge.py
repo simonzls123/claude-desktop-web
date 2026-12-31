@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote, urlencode
 
@@ -355,8 +356,14 @@ def _load_records_uncached():
                         "archived": bool(o.get("isArchived")),
                         "parentId": pid,
                         "status": status,
+                        "busySince": (int(lv.get("statusUpdatedAt") or lv.get("promptedAt") or 0)
+                                      if (lv is not None and status == "working") else 0),
                         "model": o.get("model"),
                         "permissionMode": o.get("permissionMode"),
+                        "scheduledTaskId": o.get("scheduledTaskId") or "",
+                        "_turnSummary": ((o.get("postTurnSummary") or {}).get("status_detail") or "").strip(),
+                        "_awaiting": bool(o.get("interruptedAwaitingPerson")),
+                        "_createdAt": int(o.get("createdAt") or 0),
                         "_scope": "%s/%s" % (os.path.basename(acct), os.path.basename(ws)),
                     }
     # 子会话（spawnedFrom）在跑时父会话同样算进行中：桌面端父会话结束当前回合后等待子会话回报，
@@ -521,6 +528,511 @@ def transcript_path(sess):
     return hits[0] if hits else None
 
 
+# ---------------------------------------------------------------- 定时任务（桌面 scheduled-tasks）
+
+_CRON_MONTHS = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+                "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+_CRON_DOWS = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
+
+
+def _cron_atom(s):
+    s = (s or "").strip().lower()
+    if s in _CRON_MONTHS:
+        return _CRON_MONTHS[s]
+    if s in _CRON_DOWS:
+        return _CRON_DOWS[s]
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+
+def _cron_vals(part, lo, hi):
+    vals = set()
+    for piece in part.split(","):
+        piece = piece.strip()
+        if not piece:
+            return None
+        step = 1
+        has_step = "/" in piece
+        if has_step:
+            base, st = piece.split("/", 1)
+            try:
+                step = int(st)
+            except ValueError:
+                return None
+            if step <= 0:
+                return None
+        else:
+            base = piece
+        if base == "*":
+            a, b = lo, hi
+        elif "-" in base:
+            x, y = base.split("-", 1)
+            a, b = _cron_atom(x), _cron_atom(y)
+            if a is None or b is None:
+                return None
+        else:
+            a = _cron_atom(base)
+            if a is None:
+                return None
+            b = hi if has_step else a
+        for v in range(a, b + 1, step):
+            if lo <= v <= hi:
+                vals.add(v)
+    return vals or None
+
+
+def _cron_next_ms(cron, after=None):
+    """5 字段 cron（本地时间）的下一次触发时间（毫秒时间戳）；无法解析返回 0。"""
+    parts = (cron or "").split()
+    if len(parts) != 5:
+        return 0
+    mins = _cron_vals(parts[0], 0, 59)
+    hours = _cron_vals(parts[1], 0, 23)
+    doms = _cron_vals(parts[2], 1, 31)
+    mons = _cron_vals(parts[3], 1, 12)
+    dows = _cron_vals(parts[4], 0, 7)
+    if not (mins and hours and doms and mons and dows):
+        return 0
+    dows = {0 if d == 7 else d for d in dows}
+    dom_restricted = parts[2].strip() != "*"
+    dow_restricted = parts[4].strip() != "*"
+    if after is None:
+        after = datetime.now()
+    dt = after.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    limit = dt + timedelta(days=370)
+    while dt < limit:
+        if dt.month not in mons:
+            if dt.month == 12:
+                dt = dt.replace(year=dt.year + 1, month=1, day=1, hour=0, minute=0)
+            else:
+                dt = dt.replace(month=dt.month + 1, day=1, hour=0, minute=0)
+            continue
+        dow = (dt.weekday() + 1) % 7
+        dm = dt.day in doms
+        dw = dow in dows
+        if dom_restricted and dow_restricted:
+            day_ok = dm or dw
+        elif dom_restricted:
+            day_ok = dm
+        elif dow_restricted:
+            day_ok = dw
+        else:
+            day_ok = True
+        if not day_ok:
+            dt = (dt + timedelta(days=1)).replace(hour=0, minute=0)
+            continue
+        if dt.hour not in hours:
+            dt = (dt + timedelta(hours=1)).replace(minute=0)
+            continue
+        if dt.minute not in mins:
+            dt = dt + timedelta(minutes=1)
+            continue
+        return int(dt.timestamp() * 1000)
+    return 0
+
+
+def _iso_ms(s):
+    if not isinstance(s, str) or not s:
+        return 0
+    try:
+        return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() * 1000)
+    except Exception:
+        return 0
+
+
+def _skill_description(path):
+    if not isinstance(path, str) or not path:
+        return ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            txt = f.read(4000)
+    except Exception:
+        return ""
+    if txt.startswith("---"):
+        end = txt.find("\n---", 3)
+        if end > 0:
+            m = re.search(r"^description:\s*(.+)$", txt[3:end], re.M)
+            if m:
+                return m.group(1).strip().strip('"\'')
+    return ""
+
+
+def _run_public(r):
+    st = r.get("status") or "offline"
+    if st == "working":
+        status = "running"
+    elif r.get("_awaiting"):
+        status = "needs_input"
+    else:
+        status = "succeeded"
+    summary = (r.get("_turnSummary") or "").strip()
+    if len(summary) > 300:
+        summary = summary[:300]
+    return {
+        "session": r["id"],
+        "title": r.get("title") or "定时任务",
+        "status": status,
+        "startedAt": int(r.get("_createdAt") or 0),
+        "lastActivityAt": int(r.get("lastActivityAt") or 0),
+        "summary": summary,
+        "archived": bool(r.get("archived")),
+    }
+
+
+def build_schedules():
+    """桌面端定时任务列表（scheduled-tasks.json）+ 每个任务的运行会话（session 记录带 scheduledTaskId）。"""
+    recs = _all_records()
+    runs_by_task = {}
+    for r in recs.values():
+        tid = r.get("scheduledTaskId") or ""
+        if tid:
+            runs_by_task.setdefault(tid, []).append(r)
+    tasks = []
+    seen_files = set()
+    for root in _session_store_roots():
+        for p in glob.glob(os.path.join(root, "*", "*", "scheduled-tasks.json")):
+            rp = os.path.realpath(p)
+            if rp in seen_files:
+                continue
+            seen_files.add(rp)
+            try:
+                with open(p, encoding="utf-8") as f:
+                    o = json.load(f)
+            except Exception:
+                continue
+            for t in (o.get("scheduledTasks") or []):
+                if not isinstance(t, dict) or not t.get("id"):
+                    continue
+                tid = t["id"]
+                cron = t.get("cronExpression") or ""
+                fire_raw = t.get("fireAt")
+                fire_ms = 0
+                if isinstance(fire_raw, (int, float)) and fire_raw > 0:
+                    fire_ms = int(fire_raw)
+                elif isinstance(fire_raw, str) and fire_raw:
+                    fire_ms = _iso_ms(fire_raw)
+                enabled = bool(t.get("enabled", True))
+                next_ms = 0
+                if enabled:
+                    if cron:
+                        next_ms = _cron_next_ms(cron)
+                    elif fire_ms > int(time.time() * 1000):
+                        next_ms = fire_ms
+                runs = [_run_public(r) for r in runs_by_task.get(tid, [])]
+                runs.sort(key=lambda x: -(x.get("startedAt") or 0))
+                tasks.append({
+                    "id": tid,
+                    "title": t.get("displayName") or tid,
+                    "description": _skill_description(t.get("filePath")),
+                    "enabled": enabled,
+                    "cron": cron,
+                    "fireAt": fire_ms,
+                    "nextRunAt": next_ms,
+                    "lastRunAt": _iso_ms(t.get("lastRunAt")),
+                    "createdAt": int(t.get("createdAt") or 0),
+                    "cwd": t.get("cwd") or "",
+                    "workspace": _ws_name(t.get("cwd") or ""),
+                    "runs": runs[:8],
+                })
+    tasks.sort(key=lambda x: (-(x.get("nextRunAt") or 0), -(x.get("createdAt") or 0), x.get("id") or ""))
+    return tasks
+
+
+SCHED_HELPER_FILE = os.path.join(BASE_DIR, "schedules_helper.json")
+_sched_mut_lock = threading.Lock()
+
+
+def _sched_helper_sid():
+    try:
+        with open(SCHED_HELPER_FILE, encoding="utf-8") as f:
+            sid = (json.load(f) or {}).get("sid") or ""
+    except Exception:
+        sid = ""
+    if sid and find_session(sid):
+        return sid
+    return ""
+
+
+def _sched_helper_save(sid):
+    try:
+        with open(SCHED_HELPER_FILE, "w", encoding="utf-8") as f:
+            json.dump({"sid": sid}, f)
+    except Exception:
+        pass
+
+
+def _sched_helper_send(text):
+    """把操作指令发给桌面端的「手机定时任务助手」会话（没有就新建），返回 (sid, err)。"""
+    sid = _sched_helper_sid()
+    if sid:
+        # 上一轮还没收尾时稍等，避免消息排队/发送失败
+        for _ in range(15):
+            s = find_session(sid)
+            if not s or s.get("status") != "working":
+                break
+            time.sleep(1.0)
+        try:
+            res = send_to_session(sid, text)
+        except HelperError as e:
+            return "", "发送给定时助手失败: %s" % e
+        if res.get("ok"):
+            return sid, ""
+        return "", res.get("error") or "发送给定时助手失败"
+    ws = "aaa"
+    try:
+        lay = build_layout().get("layout") or []
+        names = []
+        for sec in lay:
+            if sec.get("kind") == "sessions":
+                for w in (sec.get("workspaces") or []):
+                    names.append(w.get("name") or "")
+            else:
+                for s in (sec.get("sessions") or []):
+                    names.append(s.get("workspace") or "")
+        if "aaa" in names:
+            ws = "aaa"
+        elif names:
+            ws = names[0]
+    except Exception:
+        pass
+    try:
+        st = helper.call({"cmd": "sid"}, timeout=25)
+    except HelperError as e:
+        return "", "桌面端未运行: %s" % e
+    if not st.get("ok"):
+        return "", "桌面端未运行"
+    prev = st.get("active_sid") or ""
+    r = helper.call({"cmd": "new", "ws_b64": b64(ws), "prev_sid": prev}, timeout=40)
+    if not r.get("ok"):
+        msg = {"workspace_button_not_found": "桌面侧栏里找不到工作区的新建按钮",
+               "no_new_session": "新建会话超时"}.get(r.get("err"), "新建助手会话失败: %s" % r.get("err"))
+        return "", msg
+    try:
+        _send_via_helper(text, [], [])
+    except HelperError as e:
+        return "", "发送给定时助手失败: %s" % e
+    sid2 = r.get("sid") or ""
+    if not sid2:
+        for _ in range(40):
+            time.sleep(0.3)
+            try:
+                st2 = helper.call({"cmd": "sid"}, timeout=20)
+            except HelperError:
+                continue
+            s2 = st2.get("active_sid") or ""
+            if s2 and s2 != prev:
+                sid2 = s2
+                break
+    if not sid2:
+        return "", "未能获取助手会话 ID"
+    _sched_helper_save(sid2)
+    _bust_records()
+    return sid2, ""
+
+
+def _sched_file_ids():
+    ids = {}
+    for root in _session_store_roots():
+        for p in glob.glob(os.path.join(root, "*", "*", "scheduled-tasks.json")):
+            try:
+                with open(p, encoding="utf-8") as f:
+                    o = json.load(f)
+            except Exception:
+                continue
+            for t in (o.get("scheduledTasks") or []):
+                if isinstance(t, dict) and t.get("id"):
+                    ids[t["id"]] = t
+    return ids
+
+
+def _sched_wait(check, timeout=90):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        _bust_records()
+        try:
+            if check():
+                return True
+        except Exception:
+            pass
+        # 助手会话若弹出审批按钮（Allow 等），自动点允许
+        try:
+            r = helper.call({"cmd": "actions"}, timeout=15)
+            for a in (r.get("actions") or []):
+                if re.search(r"allow|approve|允许|批准|yes", a, re.I):
+                    helper.call({"cmd": "click_action", "name_b64": b64(a)}, timeout=15)
+                    break
+        except Exception:
+            pass
+        time.sleep(1.2)
+    return False
+
+
+def _schedule_create_natural(text):
+    """自然语言建定时任务：把用户原话交给桌面端助手会话，由 Claude 理解后调用官方工具创建。"""
+    now = datetime.now().astimezone()
+    weekday_cn = "一二三四五六日"[now.weekday()]
+    base_id = "phone-" + format(int(time.time() * 1000), "x")
+    with _sched_mut_lock:
+        before = set(_sched_file_ids().keys())
+        tid = base_id
+        n = 2
+        while tid in before:
+            tid = "%s-%d" % (base_id, n)
+            n += 1
+        msg = (
+            "现在时间：%s（周%s，UTC%s）。请根据下面用户的要求，立即使用 mcp__scheduled-tasks__create_scheduled_task "
+            "工具创建定时任务（若该工具尚未加载，先用 ToolSearch 加载它；不要询问用户，按最合理的理解直接创建）。\n"
+            "用户要求：%s\n"
+            '参数建议：taskId 用 "%s"；title 用简短中文标题；description 用一句话描述；'
+            "prompt 写成完整、自包含的执行指令（每次运行都是全新会话，要包含用户希望做什么、输出什么）；"
+            'cronExpression 用 5 字段本地时间（如每天 9 点 "0 9 * * *"，工作日 "0 9 * * 1-5"），'
+            "一次性任务用带时区的 fireAt ISO 时间；用户没指定时间则用合理时间或仅手动（不设 cron/fireAt）。"
+            "工具调用成功后只回复「已创建」。"
+        ) % (now.strftime("%Y-%m-%d %H:%M"), weekday_cn, now.strftime("%z")[:3], text, tid)
+        sid, err = _sched_helper_send(msg)
+        if err:
+            return {"ok": False, "error": err}
+        new_id = {"id": ""}
+
+        def _check():
+            cur = _sched_file_ids()
+            added = [k for k in cur.keys() if k not in before]
+            if added:
+                new_id["id"] = added[-1]
+                return True
+            return False
+
+        ok = _sched_wait(_check, timeout=120)
+        if not ok:
+            return {"ok": False, "error": "等待桌面端创建超时（请到桌面端查看「手机定时任务助手」会话）"}
+    _bust_records()
+    return {"ok": True, "id": new_id["id"]}
+
+
+def schedule_create(req):
+    natural = str(req.get("text") or "").strip()
+    if natural:
+        return _schedule_create_natural(natural)
+    # 结构化参数模式：让桌面端助手会话调用官方 create_scheduled_task 工具
+    title = str(req.get("title") or "").strip()
+    prompt = str(req.get("prompt") or "").strip()
+    if not title or not prompt:
+        return {"ok": False, "error": "标题和提示词不能为空"}
+    kind = str(req.get("kind") or "manual").strip()
+    cron = ""
+    fire_at = ""
+    hh = mm = ""
+    if kind in ("daily", "weekday", "weekly", "once"):
+        tm = str(req.get("time") or "09:00").strip()
+        m = re.match(r"^(\d{1,2}):(\d{2})$", tm)
+        if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+            return {"ok": False, "error": "时间格式应为 HH:mm"}
+        hh = str(int(m.group(1)))
+        mm = str(int(m.group(2)))
+    if kind == "daily":
+        cron = "%s %s * * *" % (mm, hh)
+    elif kind == "weekday":
+        cron = "%s %s * * 1-5" % (mm, hh)
+    elif kind == "weekly":
+        try:
+            dow = int(req.get("dow", 1))
+        except Exception:
+            dow = 1
+        if not 0 <= dow <= 6:
+            return {"ok": False, "error": "星期取值错误"}
+        cron = "%s %s * * %d" % (mm, hh, dow)
+    elif kind == "once":
+        ds = str(req.get("date") or "").strip()
+        md = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", ds)
+        if not md:
+            return {"ok": False, "error": "日期格式应为 YYYY-MM-DD"}
+        try:
+            dt = datetime(int(md.group(1)), int(md.group(2)), int(md.group(3)), int(hh), int(mm))
+        except ValueError:
+            return {"ok": False, "error": "日期无效"}
+        if int(dt.timestamp() * 1000) <= int(time.time() * 1000) + 30000:
+            return {"ok": False, "error": "一次性任务时间必须在未来"}
+        fire_at = dt.astimezone().isoformat(timespec="seconds")
+    elif kind != "manual":
+        return {"ok": False, "error": "不支持的重复类型"}
+    tid = re.sub(r"[^a-z0-9-]", "", str(req.get("id") or "").strip().lower())
+    if len(tid) < 2:
+        tid = "phone-" + format(int(time.time() * 1000), "x")
+    desc = str(req.get("desc") or "").strip()
+    if not desc:
+        desc = (prompt.splitlines()[0] if prompt else title)[:60]
+    lines = [
+        "请立即使用 mcp__scheduled-tasks__create_scheduled_task 工具创建定时任务（若该工具尚未加载，"
+        "先用 ToolSearch 加载它；不要询问用户，直接调用）：",
+        'taskId: "%s"' % tid,
+        "title: %s" % json.dumps(title, ensure_ascii=False),
+        "description: %s" % json.dumps(desc, ensure_ascii=False),
+        "prompt: %s" % json.dumps(prompt, ensure_ascii=False),
+    ]
+    if cron:
+        lines.append('cronExpression: "%s"（本地时间）' % cron)
+    elif fire_at:
+        lines.append('fireAt: "%s"' % fire_at)
+    else:
+        lines.append("不设置 cronExpression 和 fireAt（仅手动运行）。")
+    lines.append("工具调用成功后只回复「已创建」。")
+    text = "\n".join(lines)
+    with _sched_mut_lock:
+        ids = _sched_file_ids()
+        base_id = tid
+        n = 2
+        while tid in ids:
+            tid = "%s-%d" % (base_id, n)
+            n += 1
+        text = text.replace('taskId: "%s"' % base_id, 'taskId: "%s"' % tid, 1)
+        before = set(ids.keys())
+        sid, err = _sched_helper_send(text)
+        if err:
+            return {"ok": False, "error": err}
+        actual = {"id": tid}
+
+        def _check_created():
+            cur = _sched_file_ids()
+            added = [k for k in cur.keys() if k not in before]
+            if added:
+                # 桌面端在 taskId 目录已存在时可能自动改名（如末尾加 -2），以实际新增的 id 为准
+                actual["id"] = added[-1]
+                return True
+            return False
+
+        ok = _sched_wait(_check_created, timeout=90)
+        if not ok:
+            return {"ok": False, "error": "等待桌面端创建超时（请到桌面端查看「手机定时任务助手」会话）"}
+        tid = actual["id"]
+    _bust_records()
+    return {"ok": True, "id": tid, "session": sid}
+
+
+def schedule_delete(req):
+    """手机端删除定时任务：让桌面端助手会话调用官方 delete_scheduled_task 工具。"""
+    tid = str(req.get("id") or "").strip()
+    if not tid:
+        return {"ok": False, "error": "缺少任务 id"}
+    with _sched_mut_lock:
+        ids = _sched_file_ids()
+        if tid not in ids:
+            return {"ok": True, "id": tid, "already": True}
+        title = ids[tid].get("displayName") or tid
+        text = ("请立即使用 mcp__scheduled-tasks__delete_scheduled_task 工具删除定时任务 taskId=\"%s\"（%s）"
+                "（若工具尚未加载先用 ToolSearch 加载；不要询问用户，直接调用）。删除成功后只回复「已删除」。" % (
+                    tid, title))
+        sid, err = _sched_helper_send(text)
+        if err:
+            return {"ok": False, "error": err}
+        ok = _sched_wait(lambda: tid not in _sched_file_ids(), timeout=90)
+        if not ok:
+            return {"ok": False, "error": "等待桌面端删除超时（请到桌面端查看「手机定时任务助手」会话）"}
+    _bust_records()
+    return {"ok": True, "id": tid}
+
+
 # ---------------------------------------------------------------- transcript
 
 TRANSCRIPT_WINDOW = 60      # first-screen window (after=0) and before/limit default
@@ -642,6 +1154,291 @@ def _xml_tag(s, name):
     return m.group(1).strip() if m else ""
 
 
+TURN_ACTS_KEY = "__turn_acts__"
+DOC_ART_EXT = (".md", ".markdown", ".txt", ".pdf", ".docx", ".xlsx", ".pptx", ".csv")
+
+
+def _reset_turn(seen):
+    seen.pop(TURN_THINK_KEY, None)
+    seen.pop(TURN_THINK_RAW, None)
+    seen.pop(TURN_ACTS_KEY, None)
+    for k in [k for k in list(seen.keys()) if isinstance(k, str) and k.startswith("__pending__:")]:
+        seen.pop(k, None)
+
+
+def _acts_state(seen):
+    st = seen.get(TURN_ACTS_KEY)
+    if not isinstance(st, dict):
+        st = {"edited": [], "created": [], "commands": 0, "stuck": 0, "other": 0,
+              "added": 0, "removed": 0, "text_idx": None, "actions_idx": None}
+        seen[TURN_ACTS_KEY] = st
+    return st
+
+
+def _acts_payload(st):
+    return {
+        "edited": len(st["edited"]),
+        "created": len(st["created"]),
+        "commands": st["commands"],
+        "stuck": st["stuck"],
+        "other": st["other"],
+        "added": st["added"],
+        "removed": st["removed"],
+    }
+
+
+def _acts_apply(items, seen, track, ts, changed_ref):
+    """把本轮工具操作汇总挂到最后一条助手文本消息下面（没有文本时用单独的 actions 条目）。"""
+    st = seen.get(TURN_ACTS_KEY)
+    if not isinstance(st, dict):
+        return
+    pl = _acts_payload(st)
+    if not any(pl.values()):
+        return
+    tidx = st.get("text_idx")
+    aidx = st.get("actions_idx")
+    target = None
+    if isinstance(tidx, int) and 0 <= tidx < len(items) and items[tidx].get("kind") == "text":
+        target = tidx
+        if isinstance(aidx, int) and aidx != tidx and 0 <= aidx < len(items) and items[aidx].get("kind") == "actions":
+            if items[aidx].get("acts") is not None:
+                items[aidx].pop("acts", None)
+                _track(track, aidx)
+                changed_ref[0] = True
+    else:
+        if isinstance(aidx, int) and 0 <= aidx < len(items) and items[aidx].get("kind") == "actions":
+            target = aidx
+        else:
+            target = len(items)
+            items.append({"role": "assistant", "kind": "actions", "ts": ts})
+            st["actions_idx"] = target
+            _track(track, target)
+            changed_ref[0] = True
+    it = items[target]
+    if it.get("acts") != pl:
+        it["acts"] = pl
+        _track(track, target)
+        changed_ref[0] = True
+
+
+def _acts_on_tool_use(items, seen, track, ts, b):
+    tname = b.get("name") or ""
+    tid = b.get("id") or ""
+    inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+    if tid:
+        tpath = inp.get("file_path") or inp.get("path") or ""
+        tdet = _tool_detail(tname, inp)
+        seen["__toolinfo__:" + tid] = {"name": tname, "path": tpath}
+        seen["__pending__:" + tid] = {"name": tname, "path": tpath, "detail": tdet, "started": _iso_ms(ts)}
+    st = _acts_state(seen)
+    if tname in ("Bash", "PowerShell", "bash"):
+        st["commands"] += 1
+    elif tname not in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+        st["other"] += 1
+    if not any((st["edited"], st["created"], st["commands"], st["other"], st["stuck"], st["added"], st["removed"])):
+        return False
+    ch = [False]
+    _acts_apply(items, seen, track, ts, ch)
+    return ch[0]
+
+
+def _acts_on_tool_result(items, seen, track, ts, tname, tur):
+    if tname not in ("Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "bash"):
+        return False
+    st = _acts_state(seen)
+    art_added = False
+    if tname in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+        fp = tur.get("filePath") or ""
+        if not fp:
+            fp = ts or tname
+        # 文档类产物（.md/.pdf/.docx 等）：在聊天里生成可点开的文件卡片（每轮每个文件一次）
+        if isinstance(fp, str) and os.path.splitext(fp)[1].lower() in DOC_ART_EXT and os.path.isfile(fp):
+            arts = st.get("artifacts")
+            if not isinstance(arts, list):
+                arts = []
+                st["artifacts"] = arts
+            if fp not in arts:
+                arts.append(fp)
+                normp = fp.replace("\\", "/")
+                _track(track, len(items))
+                items.append({
+                    "role": "assistant",
+                    "kind": "files",
+                    "caption": "",
+                    "files": [{"path": normp, "name": os.path.basename(fp),
+                               "image": bool(IMAGE_EXT_RE.search(normp))}],
+                    "ts": ts,
+                })
+                art_added = True
+        is_create = False
+        if tname == "Write":
+            typ = str(tur.get("type") or "")
+            is_create = (typ == "create") or (tur.get("originalFile") is None and typ != "update")
+        if is_create:
+            if fp not in st["created"]:
+                st["created"].append(fp)
+        else:
+            if fp not in st["edited"] and fp not in st["created"]:
+                st["edited"].append(fp)
+        sp = tur.get("structuredPatch")
+        if isinstance(sp, list):
+            for h in sp:
+                if not isinstance(h, dict):
+                    continue
+                for ln in (h.get("lines") or []):
+                    if not isinstance(ln, str) or not ln:
+                        continue
+                    if ln.startswith("+"):
+                        st["added"] += 1
+                    elif ln.startswith("-"):
+                        st["removed"] += 1
+        elif tname == "Write" and is_create:
+            content = tur.get("content") or ""
+            if isinstance(content, str) and content:
+                st["added"] += content.count("\n") + 1
+    elif tur.get("interrupted"):
+        st["stuck"] += 1
+    ch = [False]
+    _acts_apply(items, seen, track, ts, ch)
+    return ch[0] or art_added
+
+
+def _tool_result_images(b, tur):
+    out = []
+    c = b.get("content")
+    if isinstance(c, list):
+        for x in c:
+            if isinstance(x, dict) and x.get("type") == "image":
+                src = x.get("source") or {}
+                if src.get("type") == "base64" and src.get("data"):
+                    media = src.get("media_type") or "image/png"
+                    data = src.get("data") or ""
+                    if len(data) <= 12_000_000:
+                        out.append({"media_type": media, "ref": _remember_embed(media, data)})
+    if not out and isinstance(tur, dict) and tur.get("type") == "image":
+        f = tur.get("file") or {}
+        data = f.get("base64") or ""
+        if isinstance(data, str) and data and len(data) <= 12_000_000:
+            media = f.get("mimeType") or "image/png"
+            out.append({"media_type": media, "ref": _remember_embed(media, data)})
+    return out
+
+
+def _base_name(p):
+    p = (p or "").replace("\\", "/").rstrip("/")
+    return p.rsplit("/", 1)[-1] if p else ""
+
+
+def _short(s, n=48):
+    s = " ".join(str(s or "").split())
+    if len(s) > n:
+        s = s[:n - 1] + "…"
+    return s
+
+
+def _tool_detail(name, inp):
+    """从工具入参里提取用于动作条的细节（命令首行/搜索词/URL/子代理描述等）。"""
+    if not isinstance(inp, dict):
+        return ""
+    if name in ("Bash", "PowerShell", "bash"):
+        # 桌面端显示的是这次调用的原始描述（description），没有才退回通用文案
+        desc = inp.get("description")
+        if isinstance(desc, str) and desc.strip():
+            return " ".join(desc.strip().split())[:200]
+        return ""
+    if name in ("Grep", "Glob"):
+        return _short(inp.get("pattern") or "", 36)
+    if name == "WebFetch":
+        return _short(inp.get("url") or "", 56)
+    if name == "WebSearch":
+        return _short(inp.get("query") or "", 36)
+    if name in ("Task", "Agent"):
+        return _short(inp.get("description") or inp.get("subagent_type") or "", 36)
+    if name == "Skill":
+        return _short(inp.get("skill") or inp.get("name") or "", 30)
+    if name == "SendUserFile":
+        fs = inp.get("files") or []
+        if isinstance(fs, list) and fs:
+            return _base_name(fs[0])
+    if name == "ExitPlanMode":
+        return "计划"
+    return ""
+
+
+def _activity_label(name, path="", detail=""):
+    """与桌面端一致的英文动作描述（不做翻译，细节用原始命令/文件名/搜索词）。"""
+    base = _base_name(path)
+    d = detail or ""
+    if name in ("Bash", "PowerShell", "bash"):
+        return d if d else "Running a command"
+    if name == "Read":
+        return ("Reading " + (base or d)) if (base or d) else "Reading a file"
+    if name in ("Edit", "MultiEdit", "NotebookEdit"):
+        return ("Editing " + base) if base else "Editing a file"
+    if name == "Write":
+        return ("Writing " + base) if base else "Writing a file"
+    if name == "Grep":
+        return ("Searching " + d) if d else "Searching files"
+    if name == "Glob":
+        return ("Finding " + d) if d else "Finding files"
+    if name == "WebFetch":
+        return ("Fetching " + d) if d else "Fetching a web page"
+    if name == "WebSearch":
+        return ("Searching the web for " + d) if d else "Searching the web"
+    if name in ("Task", "Agent"):
+        return d if d else "Running an agent"
+    if name == "Skill":
+        return ("Running skill " + d) if d else "Running a skill"
+    if name == "SendUserFile":
+        return ("Sending " + d) if d else "Sending files"
+    if name == "ExitPlanMode":
+        return "Presenting a plan"
+    if name == "mcp__ccd_turn__update_plan":
+        return "Updating the task list"
+    if name == "mcp__ccd_turn__wrap_up":
+        return "Wrapping up"
+    if name.startswith("mcp__"):
+        return "Running tool " + name.split("__")[-1]
+    return ("Running " + name) if name else "Working"
+
+
+def _current_activity(seen, status, busy_since=0):
+    """当前动作（未完成 tool_use 的详细描述）；计时从整轮进入 busy 的时间累计，不随动作切换归零。"""
+    if status != "working":
+        return None
+    seen = seen or {}
+    best = None
+    for k, v in seen.items():
+        if isinstance(k, str) and k.startswith("__pending__:") and isinstance(v, dict):
+            if best is None or int(v.get("started") or 0) < int(best.get("started") or 0):
+                best = v
+    start = int(busy_since or 0)
+    if start <= 0:
+        start = int(seen.get("__last_ts__") or 0)
+    if not isinstance(best, dict):
+        return {"tool": "", "label": "Thinking", "startedAt": start}
+    name = best.get("name") or ""
+    return {
+        "tool": name,
+        "label": _activity_label(name, best.get("path") or "", best.get("detail") or ""),
+        "startedAt": start,
+        "toolStartedAt": int(best.get("started") or 0),
+    }
+
+
+def _activity_for_path(path, status, busy_since=0):
+    if not path or status != "working":
+        return None
+    with _cache_lock:
+        ent = _cache.get(path)
+    if ent is None:
+        return None
+    try:
+        return _current_activity(ent.get("seen") or {}, status, busy_since)
+    except Exception:
+        return None
+
+
 def _consume_record(o, items, seen, track=None):
     """Consume one JSONL record. Returns True if items was appended to or updated.
     track (optional [int]) receives the lowest item index appended/updated."""
@@ -649,6 +1446,10 @@ def _consume_record(o, items, seen, track=None):
         return False
     t = o.get("type")
     ts = o.get("timestamp")
+    if ts:
+        _tsms = _iso_ms(ts)
+        if _tsms > 0:
+            seen["__last_ts__"] = _tsms
     if t == "attachment":
         # 用户在 Claude 工作期间发来的中途消息（桌面端 absorbed_mid_turn）：transcript 里没有普通
         # user 记录，只有 queued_command attachment，这里还原成用户消息显示
@@ -667,8 +1468,7 @@ def _consume_record(o, items, seen, track=None):
                 seen[qkey] = len(items)
                 _track(track, len(items))
                 items.append({"role": "user", "kind": "text", "text": qtxt, "ts": ts})
-                seen.pop(TURN_THINK_KEY, None)
-                seen.pop(TURN_THINK_RAW, None)
+                _reset_turn(seen)
                 return True
         return False
     if t == "user":
@@ -679,6 +1479,8 @@ def _consume_record(o, items, seen, track=None):
         texts = []
         images = []
         plan_changed = False
+        shots_changed = False
+        acts_changed = False
         if isinstance(content, str):
             if content.strip():
                 texts = [content]
@@ -699,8 +1501,10 @@ def _consume_record(o, items, seen, track=None):
                                 "ref": _remember_embed(media, data),
                             })
                 elif b.get("type") == "tool_result":
-                    # ExitPlanMode 的结果：更新对应计划卡片状态（待确认 → 已批准/未采纳）
                     tid = b.get("tool_use_id") or ""
+                    if tid:
+                        seen.pop("__pending__:" + tid, None)
+                    # ExitPlanMode 的结果：更新对应计划卡片状态（待确认 → 已批准/未采纳）
                     pidx = seen.get(PLAN_SEEN_PREFIX + tid) if tid else None
                     if isinstance(pidx, int) and 0 <= pidx < len(items) and items[pidx].get("kind") == "plan":
                         rtxt = b.get("content")
@@ -718,9 +1522,50 @@ def _consume_record(o, items, seen, track=None):
                             items[pidx]["status"] = st
                             _track(track, pidx)
                             plan_changed = True
+                    # 工具结果：Read 图片/截图 → 作为图片消息展示；Edit/Write/Bash → 操作汇总
+                    ti = seen.get("__toolinfo__:" + tid) if tid else None
+                    tname = ti.get("name") if isinstance(ti, dict) else ""
+                    tpath = ti.get("path") if isinstance(ti, dict) else ""
+                    tur = o.get("toolUseResult")
+                    if isinstance(tur, dict) and tname:
+                        if _acts_on_tool_result(items, seen, track, ts, tname, tur):
+                            acts_changed = True
+                    if tid and ("__imgtr__:" + tid) not in seen:
+                        pics = _tool_result_images(b, tur)
+                        if pics:
+                            seen["__imgtr__:" + tid] = True
+                            cap = _base_name(tpath)
+                            if (items and items[-1].get("kind") == "image" and
+                                    len(items[-1].get("images") or []) < 24):
+                                # 同一轮连续查看的截图合并成一条图片消息（手机上排成一排小缩略图）
+                                items[-1]["images"].extend(pics)
+                                if cap and not items[-1].get("caption"):
+                                    items[-1]["caption"] = cap
+                                _track(track, len(items) - 1)
+                            else:
+                                _track(track, len(items))
+                                items.append({
+                                    "role": "assistant",
+                                    "kind": "image",
+                                    "images": pics,
+                                    "caption": cap,
+                                    "ts": ts,
+                                })
+                            shots_changed = True
         if texts and not images:
             raw_txt = "\n".join(texts)
             stripped = raw_txt.strip()
+            if stripped.startswith("<scheduled-task ") and "</scheduled-task>" in stripped:
+                # 定时任务运行会话的首条消息：去掉内部说明样板，只保留任务提示词
+                sm = re.match(r'<scheduled-task\s+name="([^"]*)"[^>]*>(.*?)</scheduled-task>', stripped, re.S)
+                sname = sm.group(1) if sm else ""
+                sbody = sm.group(2).strip() if sm else stripped
+                marker = "correct output."
+                if marker in sbody:
+                    sbody = sbody.split(marker, 1)[1].strip()
+                _track(track, len(items))
+                items.append({"role": "assistant", "kind": "trigger", "name": sname, "text": sbody, "ts": ts})
+                return True
             if o.get("isCompactSummary"):
                 # /compact 后自动生成的续接摘要：单独卡片展示，去掉夹带的 system-reminder 块
                 cleaned = _strip_injected(raw_txt).strip()
@@ -743,8 +1588,7 @@ def _consume_record(o, items, seen, track=None):
                     cmd_text = (cname + (" " + cargs if cargs else "")).strip()
                     _track(track, len(items))
                     items.append({"role": "user", "kind": "text", "text": cmd_text, "ts": ts})
-                    seen.pop(TURN_THINK_KEY, None)
-                    seen.pop(TURN_THINK_RAW, None)
+                    _reset_turn(seen)
                     return True
                 return plan_changed
             cleaned = _strip_injected(raw_txt).strip()
@@ -753,7 +1597,7 @@ def _consume_record(o, items, seen, track=None):
             cleaned = _strip_injected("\n".join(texts)).strip()
             texts = [cleaned] if cleaned else []
         if not texts and not images:
-            return plan_changed
+            return plan_changed or shots_changed or acts_changed
         item = {
             "role": "user",
             "kind": "text",
@@ -765,8 +1609,7 @@ def _consume_record(o, items, seen, track=None):
         _track(track, len(items))
         items.append(item)
         # a visible user message starts a new turn: stop merging thinking into the previous block
-        seen.pop(TURN_THINK_KEY, None)
-        seen.pop(TURN_THINK_RAW, None)
+        _reset_turn(seen)
         return True
     if t != "assistant":
         return False
@@ -781,10 +1624,19 @@ def _consume_record(o, items, seen, track=None):
         if not isinstance(b, dict):
             continue
         bt = b.get("type")
+        if bt == "tool_use":
+            if _acts_on_tool_use(items, seen, track, ts, b):
+                changed = True
         if bt == "text":
             txt = b.get("text") or ""
             if not clean_ws(txt):
                 continue
+            if txt.startswith("<routine_summary>"):
+                rm = re.match(r"<routine_summary>(.*?)</routine_summary>\s*(.*)", txt, re.S)
+                if rm:
+                    inner = rm.group(1).strip()
+                    rest = rm.group(2).strip()
+                    txt = rest if rest else inner
             key = (mid, bidx, "text")
             if key in seen:
                 idx = seen[key]
@@ -803,51 +1655,20 @@ def _consume_record(o, items, seen, track=None):
                     "ts": ts,
                 })
                 changed = True
-        elif bt == "thinking":
-            th = b.get("thinking") or ""
-            if not isinstance(th, str) or not clean_ws(th):
-                continue
-            key = (mid, bidx, "thinking")
-            if key in seen:
-                continue  # duplicate record for the same thinking block: keep idempotent
-            idx = seen.get(TURN_THINK_KEY)
-            if idx is not None and idx < len(items) and items[idx].get("kind") == "thinking":
-                # merge into this turn's single thinking block (raw kept only for the current turn)
-                raw = seen.get(TURN_THINK_RAW)
-                if not isinstance(raw, str):
-                    raw = items[idx].get("text") or ""
-                raw = (raw + "\n\n" + th) if raw else th
-                seen[TURN_THINK_RAW] = raw
-                seen[key] = idx
-                shown, truncated = _cap_text(raw)
-                it = items[idx]
-                it["text"] = shown
-                it["parts"] = int(it.get("parts") or 1) + 1
-                it["chars"] = len(raw)
-                if truncated:
-                    it["truncated"] = True
-                else:
-                    it.pop("truncated", None)
-                _track(track, idx)
-                changed = True
-            else:
-                seen[key] = len(items)
-                seen[TURN_THINK_KEY] = len(items)
-                seen[TURN_THINK_RAW] = th
-                shown, truncated = _cap_text(th)
-                it = {
-                    "role": "assistant",
-                    "kind": "thinking",
-                    "text": shown,
-                    "ts": ts,
-                    "parts": 1,
-                    "chars": len(th),
-                }
-                if truncated:
-                    it["truncated"] = True
-                _track(track, len(items))
-                items.append(it)
-                changed = True
+            st = seen.get(TURN_ACTS_KEY)
+            if isinstance(st, dict):
+                old_idx = st.get("text_idx")
+                if (isinstance(old_idx, int) and old_idx != idx and 0 <= old_idx < len(items) and
+                        items[old_idx].get("kind") == "text" and items[old_idx].get("acts") is not None):
+                    items[old_idx].pop("acts", None)
+                    _track(track, old_idx)
+                    changed = True
+                st["text_idx"] = idx
+                ch = [False]
+                _acts_apply(items, seen, track, ts, ch)
+                if ch[0]:
+                    changed = True
+        # thinking 块不解析也不展示（手机端只显示实时动作条），省掉合并/截断的开销
         elif bt == "tool_use" and b.get("name") == "SendUserFile":
             key = (mid, bidx, "files", b.get("id") or "")
             if key in seen:
@@ -1187,13 +2008,15 @@ def _watch_snapshot(sid):
         ent = _cache.get(tp) if tp else None
         rev = ent.get("rev", 0) if ent else 0
         total = len(ent["items"]) if ent else 0
+    st = sess.get("status", "offline")
     return {
         "total": total,
         "rev": rev,
-        "status": sess.get("status", "offline"),
+        "status": st,
         "title": sess.get("title") or "",
         "path": tp,
         "gone": False,
+        "activity": _activity_for_path(tp, st, int(sess.get("busySince") or 0)),
     }, items
 
 
@@ -1293,7 +2116,8 @@ def _push_watch_transcripts():
     for sid in watched:
         sess = find_session(sid)
         if not sess:
-            snap = {"total": 0, "rev": 0, "status": "offline", "title": "", "path": None, "gone": True}
+            snap = {"total": 0, "rev": 0, "status": "offline", "title": "", "path": None, "gone": True,
+                    "activity": None}
             items = []
             total = 0
             rev = 0
@@ -1301,13 +2125,15 @@ def _push_watch_transcripts():
         else:
             tp = transcript_path(sess)
             items, total, rev, dirty = _watch_take(tp)
+            st = sess.get("status", "offline")
             snap = {
                 "total": total,
                 "rev": rev,
-                "status": sess.get("status", "offline"),
+                "status": st,
                 "title": sess.get("title") or "",
                 "path": tp,
                 "gone": False,
+                "activity": _activity_for_path(tp, st, int(sess.get("busySince") or 0)),
             }
         with _push_watch_lock:
             prev = _push_watch.get(sid)
@@ -1316,13 +2142,15 @@ def _push_watch_transcripts():
                 continue
             if (snap["total"] == prev["total"] and snap["rev"] == prev["rev"] and
                     snap["path"] == prev["path"] and snap["status"] == prev["status"] and
-                    snap["title"] == prev["title"] and snap["gone"] == prev["gone"]):
+                    snap["title"] == prev["title"] and snap["gone"] == prev["gone"] and
+                    snap.get("activity") == prev.get("activity")):
                 continue
             _push_watch[sid] = dict(snap)
         if snap["gone"]:
             _push_broadcast("transcript", {
                 "session": sid, "start": 0, "total": 0, "messages": [],
                 "status": "offline", "title": prev.get("title") or "", "gone": True,
+                "activity": None,
             }, sid=sid)
             continue
         msgs = []
@@ -1345,6 +2173,7 @@ def _push_watch_transcripts():
         _push_broadcast("transcript", {
             "session": sid, "start": start, "total": total, "messages": msgs,
             "status": snap["status"], "title": snap["title"], "reset": reset,
+            "activity": snap.get("activity"),
         }, sid=sid)
 
 
@@ -1365,15 +2194,27 @@ def _push_watch_sessions(prev_fp, prev_layout):
     return fp, cur
 
 
+def _push_watch_schedules(prev):
+    """定时任务/运行状态变化时给列表订阅者广播 schedules 事件。"""
+    tasks = build_schedules()
+    cur = json.dumps(tasks, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if prev is not None and cur != prev:
+        _push_broadcast("schedules", {"tasks": tasks}, sessions_event=True)
+    return cur
+
+
 def _push_watcher():
     last_fp = None
     last_layout = None
+    last_sched = None
     tick = 0
     while True:
         tick += 1
         try:
             if tick == 1 or tick % 4 == 0:
                 last_fp, last_layout = _push_watch_sessions(last_fp, last_layout)
+            if tick == 1 or tick % 8 == 0:
+                last_sched = _push_watch_schedules(last_sched)
             _push_watch_transcripts()
         except Exception as e:
             sys.stderr.write("[%s] push watcher error: %r\n" % (time.strftime("%H:%M:%S"), e))
@@ -1735,6 +2576,7 @@ class Handler(BaseHTTPRequestHandler):
             hello["total"] = snap["total"] if snap else 0
             hello["status"] = snap["status"] if snap else "offline"
             hello["title"] = snap["title"] if snap else ""
+            hello["activity"] = snap.get("activity") if snap else None
             if snap and snap.get("gone"):
                 hello["gone"] = True
         self.close_connection = True
@@ -2116,6 +2958,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._json(500, {"ok": False, "error": str(e)})
             return
+        if u.path == "/api/schedules":
+            try:
+                self._json(200, {"ok": True, "tasks": build_schedules()})
+            except Exception as e:
+                self._json(500, {"ok": False, "error": str(e)})
+            return
         if u.path == "/api/transcript":
             q = parse_qs(u.query)
             sid = (q.get("session") or [""])[0]
@@ -2162,6 +3010,7 @@ class Handler(BaseHTTPRequestHandler):
                 "hasEarlier": start > 0,
             }
             resp["status"] = sess.get("status", "offline")
+            resp["activity"] = _activity_for_path(tp, resp["status"], int(sess.get("busySince") or 0))
             self._json(200, resp)
             return
         if u.path == "/api/file":
@@ -2198,7 +3047,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "private, max-age=3600")
             if not IMAGE_EXT_RE.search(req_path):
-                self.send_header("Content-Disposition", "attachment; filename*=UTF-8''%s" % quote(os.path.basename(req_path)))
+                disp = "inline" if ext in (".md", ".markdown", ".txt", ".csv", ".json", ".log", ".html") else "attachment"
+                self.send_header("Content-Disposition", "%s; filename*=UTF-8''%s" % (disp, quote(os.path.basename(req_path))))
             self.end_headers()
             self.wfile.write(data)
             return
@@ -2317,6 +3167,32 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, {"ok": False, "error": msg})
                     return
                 self._json(200, {"ok": True})
+            except Exception as e:
+                self._json(500, {"ok": False, "error": "内部错误: %s" % e})
+            return
+        if u.path == "/api/schedules/create":
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                res = schedule_create(body)
+                sys.stdout.write("[%s] schedules/create %s -> %s\n" % (
+                    time.strftime("%H:%M:%S"), json.dumps(body, ensure_ascii=False)[:200],
+                    json.dumps(res, ensure_ascii=False)[:200]))
+                sys.stdout.flush()
+                self._json(200, res)
+            except Exception as e:
+                self._json(500, {"ok": False, "error": "内部错误: %s" % e})
+            return
+        if u.path == "/api/schedules/delete":
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                res = schedule_delete(body)
+                sys.stdout.write("[%s] schedules/delete %s -> %s\n" % (
+                    time.strftime("%H:%M:%S"), json.dumps(body, ensure_ascii=False)[:200],
+                    json.dumps(res, ensure_ascii=False)[:200]))
+                sys.stdout.flush()
+                self._json(200, res)
             except Exception as e:
                 self._json(500, {"ok": False, "error": "内部错误: %s" % e})
             return

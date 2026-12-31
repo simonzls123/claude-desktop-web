@@ -27,6 +27,14 @@
     {
       "name": "EntryFormAbility_desc",
       "value": "显示进行中任务并可刷新"
+    },
+    {
+      "name": "remind_display_name",
+      "value": "Claude 定时提醒"
+    },
+    {
+      "name": "remind_desc",
+      "value": "显示下一个定时提醒，可点「知道了」消除"
     }
   ]
 }

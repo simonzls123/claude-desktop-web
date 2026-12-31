@@ -1,6 +1,7 @@
 import { notificationManager } from '@kit.NotificationKit';
 import { common, wantAgent, WantAgent, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { ScheduleRun } from '../model/Models';
 
 const NOTIFY_BUNDLE: string = 'com.juzika.claudedesktop';
 
@@ -96,6 +97,30 @@ export class Notify {
     const nid: number = 1000 + (Notify.hashNum(sid) % 8000);
     const t: string = title.length > 0 ? title : '会话';
     Notify.publish(nid, 'Claude 任务已完成', t + ' · 点击查看结果', sid, t);
+  }
+
+  // 定时任务的一次运行结束（成功/待确认等）：提醒并点击直达该次运行的会话
+  static notifySchedule(taskTitle: string, run: ScheduleRun): void {
+    if (!Notify.enabled || run.session.length === 0) {
+      return;
+    }
+    const nid: number = 12000 + (Notify.hashNum(run.session) % 4000);
+    const t: string = taskTitle.length > 0 ? taskTitle : '定时任务';
+    let detail: string = run.summary ?? '';
+    if (detail.length === 0) {
+      if (run.status === 'needs_input') {
+        detail = '需要你的处理';
+      } else if (run.status === 'succeeded') {
+        detail = '运行完成';
+      } else {
+        detail = '运行结束';
+      }
+    }
+    if (detail.length > 110) {
+      detail = detail.substring(0, 110) + '…';
+    }
+    const head: string = run.status === 'needs_input' ? '⏰ 定时任务待处理' : '⏰ 定时任务完成';
+    Notify.publish(nid, head, t + '：' + detail, run.session, run.title.length > 0 ? run.title : t);
   }
 
   // 审批按钮（Allow/Deny 等）出现时提醒；按钮集合变化才再次提醒，清空后重置。

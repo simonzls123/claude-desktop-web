@@ -12,7 +12,10 @@ import {
   LayoutSection,
   NewResp,
   PushHelloEvent,
+  PushSchedulesEvent,
   PushSessionsEvent,
+  ScheduleRun,
+  ScheduleTask,
   SessionsResp,
   SessionNode,
   SharePayload
@@ -72,6 +75,9 @@ struct Index {
   @State shareText: string = '';
   @State shareFiles: AttachFile[] = [];
   @State shareBusy: boolean = false;
+  @State schedules: ScheduleTask[] = [];
+  private schedSeen: string[] = [];
+  private schedFirst: boolean = true;
   @StorageProp('fgTick') @Watch('onWake') fgTick: number = 0;
   @StorageProp('netTick') @Watch('onWake') netTick: number = 0;
   @StorageProp('openTick') @Watch('onOpenTick') openTick: number = 0;
@@ -475,9 +481,21 @@ struct Index {
       this.lastSync = Date.now();
       Diag.lastListSyncAt = this.lastSync;
       this.trackStatus(this.layout);
-      Widget.refreshAll(getContext(this) as common.Context, this.layout);
+      Widget.refreshAll(getContext(this) as common.Context, this.layout, this.schedules);
       const w1: TopWork = this.firstWorking();
       LiveView.sync(w1.count, w1.title);
+      return;
+    }
+    if (ev === 'schedules') {
+      let sd: PushSchedulesEvent;
+      try {
+        sd = JSON.parse(data) as PushSchedulesEvent;
+      } catch (e) {
+        return;
+      }
+      if (sd.tasks !== undefined) {
+        this.applySchedules(sd.tasks);
+      }
       return;
     }
     if (ev === 'resync') {
@@ -554,6 +572,12 @@ struct Index {
         this.prevWorking = [];
         this.prevWorkingJson = '[]';
       }
+      try {
+        const ss: string = this.prefs.getSync('schedSeen', '[]') as string;
+        this.schedSeen = JSON.parse(ss) as string[];
+      } catch (e) {
+        this.schedSeen = [];
+      }
       this.view = 'list';
       this.lastSync = Date.now();
       this.consumePendingOpen();
@@ -592,11 +616,98 @@ struct Index {
       this.lastSync = Date.now();
       Diag.lastListSyncAt = this.lastSync;
       this.trackStatus(this.layout);
-      Widget.refreshAll(getContext(this) as common.Context, this.layout);
+      Widget.refreshAll(getContext(this) as common.Context, this.layout, this.schedules);
       const w2: TopWork = this.firstWorking();
       LiveView.sync(w2.count, w2.title);
+      this.loadSchedules();
     } catch (e) {
       this.hint = '连接失败: ' + (e as Error).message;
+    }
+  }
+
+  // ---------- 定时任务：列表 + 运行结束通知 ----------
+  async loadSchedules(): Promise<void> {
+    try {
+      const data = await Api.getSchedules();
+      if (data.ok && data.tasks !== undefined) {
+        this.applySchedules(data.tasks);
+      }
+    } catch (e) {
+      // 忽略瞬时错误；下次推送/刷新会再拉
+    }
+  }
+
+  private applySchedules(tasks: ScheduleTask[]): void {
+    this.schedules = tasks;
+    this.notifyScheduleRuns(tasks);
+    Widget.refreshAll(getContext(this) as common.Context, this.layout, tasks);
+  }
+
+  private notifyScheduleRuns(tasks: ScheduleTask[]): void {
+    const now: number = Date.now();
+    const seen: string[] = this.schedSeen.slice();
+    let changed: boolean = false;
+    for (const t of tasks) {
+      for (const r of (t.runs ?? [])) {
+        if (r.status === 'running' || r.session.length === 0) {
+          continue;
+        }
+        if (seen.includes(r.session)) {
+          continue;
+        }
+        seen.push(r.session);
+        changed = true;
+        // 启动后第一次拉取：只提醒 10 分钟内刚结束的运行，避免把历史运行全部弹一遍
+        const recent: boolean = !this.schedFirst || (now - (r.lastActivityAt ?? 0) < 600000);
+        if (!recent) {
+          continue;
+        }
+        if (this.view === 'chat' && this.currentSid === r.session) {
+          continue;
+        }
+        Notify.notifySchedule(t.title, r);
+      }
+    }
+    this.schedFirst = false;
+    if (seen.length > 200) {
+      seen.splice(0, seen.length - 200);
+      changed = true;
+    }
+    if (changed) {
+      this.schedSeen = seen;
+      if (this.prefs !== null) {
+        try {
+          this.prefs.putSync('schedSeen', JSON.stringify(seen));
+          this.prefs.flush();
+        } catch (e) {
+          // 忽略存储错误
+        }
+      }
+    }
+  }
+
+  private collectScheduled(layout: LayoutSection[], out: string[]): void {
+    for (const sec of layout) {
+      if (sec.kind === 'sessions') {
+        for (const w of (sec.workspaces ?? [])) {
+          for (const n of w.sessions) {
+            this.schedWalk(n, out);
+          }
+        }
+      } else {
+        for (const n of (sec.sessions ?? [])) {
+          this.schedWalk(n, out);
+        }
+      }
+    }
+  }
+
+  private schedWalk(n: SessionNode, out: string[]): void {
+    if ((n.scheduledTaskId ?? '').length > 0) {
+      out.push(n.id);
+    }
+    for (const c of n.children) {
+      this.schedWalk(c, out);
     }
   }
 
@@ -629,7 +740,9 @@ struct Index {
   private trackStatus(layout: LayoutSection[]): void {
     const working: string[] = [];
     const existing: string[] = [];
+    const schedRuns: string[] = [];
     this.collectStatuses(layout, working, existing);
+    this.collectScheduled(layout, schedRuns);
     const now: number = Date.now();
     let done: DoneInfo[] = [];
     const newlyDone: string[] = [];
@@ -666,6 +779,10 @@ struct Index {
     if (newlyDone.length > 0) {
       for (const id of newlyDone) {
         if (this.view === 'chat' && this.currentSid === id) {
+          continue;
+        }
+        if (schedRuns.includes(id)) {
+          // 定时任务的运行会话由 notifyScheduleRuns 发专用通知，避免重复提醒
           continue;
         }
         const t: string = this.findTitleById(id);
@@ -1212,6 +1329,10 @@ struct Index {
               archived: $archived,
               showArchived: $showArchived,
               doneList: $doneList,
+              schedules: $schedules,
+              onSchedOpen: () => {
+                this.loadSchedules();
+              },
               onRefresh: (): Promise<void> => {
                 return this.loadLayout();
               },

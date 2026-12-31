@@ -21,6 +21,28 @@
         "2*2",
         "4*4"
       ]
+    },
+    {
+      "name": "remind",
+      "displayName": "$string:remind_display_name",
+      "description": "$string:remind_desc",
+      "src": "./ets/widget/pages/RemindCard.ets",
+      "uiSyntax": "arkts",
+      "window": {
+        "designWidth": 720,
+        "autoDesignWidth": true
+      },
+      "colorMode": "auto",
+      "isDynamic": true,
+      "isDefault": false,
+      "updateEnabled": true,
+      "scheduledUpdateTime": "10:30",
+      "updateDuration": 0,
+      "defaultDimension": "2*2",
+      "supportDimensions": [
+        "2*2",
+        "4*4"
+      ]
     }
   ]
 }

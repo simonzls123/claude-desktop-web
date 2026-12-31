@@ -16,7 +16,49 @@ export interface SessionNode {
   status: string;
   model: string;
   permissionMode: string;
+  scheduledTaskId?: string;
   children: SessionNode[];
+}
+
+export interface ScheduleRun {
+  session: string;
+  title: string;
+  status: string;
+  startedAt: number;
+  lastActivityAt: number;
+  summary: string;
+  archived: boolean;
+}
+
+export interface ScheduleTask {
+  id: string;
+  title: string;
+  description: string;
+  enabled: boolean;
+  cron: string;
+  fireAt: number;
+  nextRunAt: number;
+  lastRunAt: number;
+  createdAt: number;
+  cwd: string;
+  workspace: string;
+  runs: ScheduleRun[];
+}
+
+export interface SchedulesResp {
+  ok: boolean;
+  tasks?: ScheduleTask[];
+  error?: string;
+}
+
+export interface ScheduleCreateReq {
+  text: string;
+}
+
+export interface ScheduleOpResp {
+  ok: boolean;
+  id?: string;
+  error?: string;
 }
 
 export interface Workspace {
@@ -62,6 +104,22 @@ export interface SharePayload {
   uris: string[];
 }
 
+export interface ActivityInfo {
+  tool?: string;
+  label?: string;
+  startedAt?: number;
+}
+
+export interface ActSummary {
+  edited: number;
+  created: number;
+  commands: number;
+  stuck: number;
+  other: number;
+  added: number;
+  removed: number;
+}
+
 export interface TodoItem {
   content: string;
   status: string;
@@ -88,6 +146,8 @@ export interface Msg {
   recap?: string;
   ask?: string;
   actions?: NextAction[];
+  name?: string;
+  acts?: ActSummary;
 }
 
 export interface SessionMeta {
@@ -103,6 +163,7 @@ export interface TranscriptResp {
   messages: Msg[];
   session?: SessionMeta;
   status?: string;
+  activity?: ActivityInfo | null;
   error?: string;
 }
 
@@ -143,6 +204,7 @@ export interface PushHelloEvent {
   status?: string;
   title?: string;
   gone?: boolean;
+  activity?: ActivityInfo | null;
 }
 
 export interface PushTranscriptEvent {
@@ -155,6 +217,11 @@ export interface PushTranscriptEvent {
   title?: string;
   reset?: boolean;
   gone?: boolean;
+  activity?: ActivityInfo | null;
+}
+
+export interface PushSchedulesEvent {
+  tasks?: ScheduleTask[];
 }
 
 export interface PushSessionsEvent {

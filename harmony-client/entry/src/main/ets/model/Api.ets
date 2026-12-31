@@ -6,6 +6,9 @@ import {
   AttachFile,
   NewResp,
   OkResp,
+  ScheduleCreateReq,
+  ScheduleOpResp,
+  SchedulesResp,
   SendResp,
   SessionsResp,
   TranscriptResp
@@ -166,6 +169,22 @@ export class Api {
     return Api.request<SessionsResp>('/api/sessions', http.RequestMethod.GET);
   }
 
+  static getSchedules(): Promise<SchedulesResp> {
+    return Api.request<SchedulesResp>('/api/schedules', http.RequestMethod.GET);
+  }
+
+  // 新建/删除定时任务要经桌面端 Claude 助手会话调用官方工具，耗时可能 5~60 秒
+  static createSchedule(body: ScheduleCreateReq): Promise<ScheduleOpResp> {
+    const ro: ReqOpts = { readTimeout: 120000, retries: 0 };
+    return Api.request<ScheduleOpResp>('/api/schedules/create', http.RequestMethod.POST, JSON.stringify(body), ro);
+  }
+
+  static deleteSchedule(id: string): Promise<ScheduleOpResp> {
+    const body: string = JSON.stringify({ 'id': id });
+    const ro: ReqOpts = { readTimeout: 120000, retries: 0 };
+    return Api.request<ScheduleOpResp>('/api/schedules/delete', http.RequestMethod.POST, body, ro);
+  }
+
   static getTranscript(sid: string, after: number): Promise<TranscriptResp> {
     return Api.request<TranscriptResp>(
       '/api/transcript?session=' + encodeURIComponent(sid) + '&after=' + after.toString(),
@@ -219,6 +238,31 @@ export class Api {
   static clickAction(name: string): Promise<SendResp> {
     const body: NameBody = { name: name };
     return Api.request<SendResp>('/api/click', http.RequestMethod.POST, JSON.stringify(body));
+  }
+
+  // 直接拉取文本/文件内容（非 JSON 响应，用于在 App 内查看 md 等文档）
+  static fetchTextUrl(url: string, timeout: number = 30000): Promise<string> {
+    const req = http.createHttp();
+    return new Promise<string>((resolve: (value: string) => void, reject: (reason: Error) => void) => {
+      req.request(url, {
+        method: http.RequestMethod.GET,
+        connectTimeout: 15000,
+        readTimeout: timeout,
+        expectDataType: http.HttpDataType.STRING
+      }).then((res: http.HttpResponse) => {
+        const status: number = res.responseCode as number;
+        const text: string = (res.result ?? '') as string;
+        req.destroy();
+        if (status >= 200 && status < 300) {
+          resolve(text);
+        } else {
+          reject(new Error('HTTP ' + status.toString()));
+        }
+      }).catch((err: BusinessError) => {
+        req.destroy();
+        reject(new Error('网络错误(' + err.code.toString() + ')'));
+      });
+    });
   }
 
   static fileUrl(sid: string, p: string): string {
