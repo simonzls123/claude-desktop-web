@@ -1,3 +1,4 @@
+import { preferences } from '@kit.ArkData';
 import { DoneInfo, LayoutSection, SessionNode, Workspace } from '../model/Models';
 import {
   baseName,
@@ -40,10 +41,47 @@ export struct SessionList {
   @Link doneList: DoneInfo[];
   onOpen: (sid: string, title: string) => void = (sid: string, title: string) => {};
   onNew: (ws: string) => void = (ws: string) => {};
+  onRefresh: () => Promise<void> = () => Promise.resolve();
   @State closedGroups: string[] = [];
   @State openNodes: string[] = [];
   @State keyword: string = '';
   @State filterMode: string = 'active';
+  @State refreshing: boolean = false;
+  private prefs: preferences.Preferences | null = null;
+
+  aboutToAppear(): void {
+    try {
+      this.prefs = preferences.getPreferencesSync(getContext(this), { name: 'cdw' });
+      const cg: string = this.prefs.getSync('closedGroups', '[]') as string;
+      this.closedGroups = JSON.parse(cg) as string[];
+      const on: string = this.prefs.getSync('openNodes', '[]') as string;
+      this.openNodes = JSON.parse(on) as string[];
+    } catch (e) {
+      this.closedGroups = [];
+      this.openNodes = [];
+    }
+  }
+
+  private saveFolds(): void {
+    if (this.prefs === null) {
+      return;
+    }
+    try {
+      this.prefs.putSync('closedGroups', JSON.stringify(this.closedGroups));
+      this.prefs.putSync('openNodes', JSON.stringify(this.openNodes));
+      this.prefs.flush();
+    } catch (e) {
+      // 忽略存储错误
+    }
+  }
+
+  private doRefresh(): void {
+    this.onRefresh().then(() => {
+      this.refreshing = false;
+    }).catch(() => {
+      this.refreshing = false;
+    });
+  }
 
   private pushNode(out: ListItem[], n: SessionNode, depth: number, showWs: boolean, prefix: string): void {
     out.push({
@@ -320,6 +358,7 @@ export struct SessionList {
       } else {
         this.closedGroups = this.closedGroups.concat([it.gkey]);
       }
+      this.saveFolds();
     })
   }
 
@@ -335,6 +374,7 @@ export struct SessionList {
             } else {
               this.openNodes = this.openNodes.concat([it.node.id]);
             }
+            this.saveFolds();
           })
       } else {
         Text('').width(18)
@@ -419,28 +459,36 @@ export struct SessionList {
       .width('100%')
       .padding({ left: 14, right: 14, top: 8, bottom: 2 })
       .alignItems(VerticalAlign.Center)
-      if (this.buildItems().length === 0) {
-        Text(this.emptyText())
-          .fontSize(14)
-          .fontColor(C_MUTED)
-          .margin({ top: 48 })
-      } else {
+      Refresh({ refreshing: $$this.refreshing }) {
         Scroll() {
           Column() {
-            ForEach(this.buildItems(), (it: ListItem) => {
-              if (it.isHeader) {
-                this.headerRow(it)
-              } else {
-                this.sessionRow(it)
-              }
-            }, (it: ListItem) => it.key)
+            if (this.buildItems().length === 0) {
+              Text(this.emptyText())
+                .fontSize(14)
+                .fontColor(C_MUTED)
+                .margin({ top: 48 })
+            } else {
+              ForEach(this.buildItems(), (it: ListItem) => {
+                if (it.isHeader) {
+                  this.headerRow(it)
+                } else {
+                  this.sessionRow(it)
+                }
+              }, (it: ListItem) => it.key)
+            }
           }
           .width('100%')
+          .padding({ bottom: 20 })
         }
-        .layoutWeight(1)
+        .width('100%')
+        .height('100%')
         .scrollBar(BarState.Off)
         .align(Alignment.Top)
       }
+      .layoutWeight(1)
+      .onRefreshing(() => {
+        this.doRefresh();
+      })
     }
     .width('100%')
     .height('100%')

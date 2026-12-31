@@ -17,6 +17,8 @@ export class SseClient {
   private decoder: util.TextDecoder = util.TextDecoder.create('utf-8');
   private buf: string = '';
   private cb: SseCallback | null = null;
+  private lastDataAt: number = 0;
+  private watchdog: number = -1;
 
   start(url: string, cb: SseCallback): void {
     if (this.started) {
@@ -24,12 +26,21 @@ export class SseClient {
     }
     this.started = true;
     this.cb = cb;
+    this.lastDataAt = Date.now();
+    // 心跳看门狗：桥每 10s 会发一条心跳（注释行），超过 30s 没收到任何字节说明连接已半开/僵死，主动断开重连
+    this.watchdog = setInterval(() => {
+      if (!this.stopped && Date.now() - this.lastDataAt > 30000) {
+        hilog.warn(0x0000, 'CDW', 'sse watchdog: no data for >30s, closing');
+        this.finish('stale');
+      }
+    }, 5000);
     const req = http.createHttp();
     this.req = req;
     req.on('dataReceive', (chunk: ArrayBuffer) => {
       if (this.stopped) {
         return;
       }
+      this.lastDataAt = Date.now();
       try {
         const opts: util.DecodeWithStreamOptions = { stream: true };
         const text: string = this.decoder.decodeWithStream(new Uint8Array(chunk), opts);
@@ -70,6 +81,10 @@ export class SseClient {
     }
     this.stopped = true;
     this.cb = null;
+    if (this.watchdog >= 0) {
+      clearInterval(this.watchdog);
+      this.watchdog = -1;
+    }
     const req = this.req;
     this.req = null;
     if (req !== null) {
@@ -92,6 +107,10 @@ export class SseClient {
       return;
     }
     this.stopped = true;
+    if (this.watchdog >= 0) {
+      clearInterval(this.watchdog);
+      this.watchdog = -1;
+    }
     this.req = null;
     const cb = this.cb;
     this.cb = null;

@@ -1,11 +1,14 @@
 import { util } from '@kit.ArkTS';
 import { common, Want } from '@kit.AbilityKit';
+import { preferences } from '@kit.ArkData';
+import { BusinessError, pasteboard } from '@kit.BasicServicesKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { promptAction } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { Api } from '../model/Api';
 import { SseClient } from '../model/Push';
+import { Diag } from '../util/Diag';
 import {
   AttachFile,
   FileRef,
@@ -64,12 +67,44 @@ export struct ChatView {
   private pushRetry: number = 0;
   private pushTimer: number = -1;
   private lastSync: number = 0;
+  private prefs: preferences.Preferences | null = null;
+  private draftTimer: number = -1;
+  @State previewUrl: string = '';
+  @State pushBanner: boolean = false;
+  @StorageProp('fgTick') @Watch('onWake') fgTick: number = 0;
+  @StorageProp('netTick') @Watch('onWake') netTick: number = 0;
+
+  // 回前台 / 网络变化：立即重建推送并补拉一次，缩短断线后的空窗期
+  onWake(): void {
+    hilog.info(0x0000, 'CDW', 'chat wake fg=%{public}d net=%{public}d', this.fgTick, this.netTick);
+    if (this.loading) {
+      return;
+    }
+    this.pushRetry = 0;
+    this.startPush();
+    this.poll();
+  }
 
   aboutToAppear(): void {
+    try {
+      this.prefs = preferences.getPreferencesSync(getContext(this), { name: 'cdw' });
+    } catch (e) {
+      this.prefs = null;
+    }
+    this.loadDraft();
+    Diag.chatActive = true;
+    Diag.chatPushOn = false;
     this.loadInitial();
   }
 
   aboutToDisappear(): void {
+    this.flushDraft();
+    if (this.draftTimer >= 0) {
+      clearTimeout(this.draftTimer);
+      this.draftTimer = -1;
+    }
+    Diag.chatActive = false;
+    Diag.chatPushOn = false;
     this.stopPush();
     if (this.pollTimer >= 0) {
       clearInterval(this.pollTimer);
@@ -81,6 +116,92 @@ export struct ChatView {
     }
   }
 
+  // ---------- 按会话草稿 ----------
+  private draftKey(): string {
+    return 'draft_' + this.sid;
+  }
+
+  private loadDraft(): void {
+    if (this.prefs === null) {
+      return;
+    }
+    try {
+      const d: string = this.prefs.getSync(this.draftKey(), '') as string;
+      if (d.length > 0 && this.inputText.length === 0) {
+        this.inputText = d;
+      }
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  private saveDraft(): void {
+    if (this.prefs === null) {
+      return;
+    }
+    try {
+      if (this.inputText.length > 0) {
+        this.prefs.putSync(this.draftKey(), this.inputText);
+      } else {
+        this.prefs.deleteSync(this.draftKey());
+      }
+    } catch (e) {
+      // 忽略
+    }
+    if (this.draftTimer >= 0) {
+      clearTimeout(this.draftTimer);
+    }
+    this.draftTimer = setTimeout(() => {
+      this.draftTimer = -1;
+      this.flushDraft();
+    }, 700);
+  }
+
+  private flushDraft(): void {
+    if (this.prefs === null) {
+      return;
+    }
+    try {
+      this.prefs.flush();
+    } catch (e) {
+      // 忽略
+    }
+  }
+
+  private copyText(t: string): void {
+    const text: string = (t ?? '').trim();
+    if (text.length === 0) {
+      return;
+    }
+    try {
+      const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      const board: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
+      board.setData(data).then(() => {
+        promptAction.showToast({ message: '已复制' });
+      }).catch((err: BusinessError) => {
+        promptAction.showToast({ message: '复制失败' });
+      });
+    } catch (e) {
+      promptAction.showToast({ message: '复制失败' });
+    }
+  }
+
+  private openExternal(uri: string, failMsg: string): void {
+    if (uri.length === 0) {
+      return;
+    }
+    const want: Want = {
+      action: 'ohos.want.action.viewData',
+      entities: ['entity.system.browsable'],
+      uri: uri
+    };
+    const ctx: common.UIAbilityContext = getContext(this) as common.UIAbilityContext;
+    ctx.startAbility(want).then(() => {
+    }).catch((err: Error) => {
+      promptAction.showToast({ message: failMsg + ': ' + (err.message ?? '') });
+    });
+  }
+
   // ---------- SSE 推送（不可用时自动回退到轮询） ----------
   private startPush(): void {
     this.stopPush();
@@ -88,6 +209,7 @@ export struct ChatView {
     const gen: number = this.pushGen;
     const client: SseClient = new SseClient();
     this.sse = client;
+    this.pushBanner = true;
     client.start(Api.pushUrl(this.sid), {
       onEvent: (ev: string, data: string) => {
         if (gen !== this.pushGen) {
@@ -100,8 +222,11 @@ export struct ChatView {
           return;
         }
         this.pushOn = false;
+        this.pushBanner = true;
+        Diag.chatPushOn = false;
         this.sse = null;
         hilog.warn(0x0000, 'CDW', 'push closed: %{public}s', reason);
+        Diag.note('聊天推送断开: ' + reason);
         if (reason.startsWith('http401') || reason.startsWith('http429')) {
           // 认证/限速失败不反复重试，交给 900ms 轮询兜底
           return;
@@ -130,6 +255,7 @@ export struct ChatView {
   private stopPush(): void {
     this.pushGen++;
     this.pushOn = false;
+    Diag.chatPushOn = false;
     if (this.pushTimer >= 0) {
       clearTimeout(this.pushTimer);
       this.pushTimer = -1;
@@ -145,6 +271,8 @@ export struct ChatView {
     hilog.info(0x0000, 'CDW', 'push event=%{public}s len=%{public}d', ev, data.length);
     if (ev === 'hello') {
       this.pushOn = true;
+      this.pushBanner = false;
+      Diag.chatPushOn = true;
       this.pushRetry = 0;
       let hello: PushHelloEvent | null = null;
       try {
@@ -321,6 +449,7 @@ export struct ChatView {
       this.title = title;
     }
     this.lastSync = Date.now();
+    Diag.lastSyncAt = this.lastSync;
     if (changed) {
       this.scrollBottom();
     }
@@ -361,6 +490,7 @@ export struct ChatView {
         throw new Error(res.error ?? '发送失败');
       }
       this.inputText = '';
+      this.saveDraft();
       this.pendingImgs = [];
       this.pendingFiles = [];
       let extra: string = '';
@@ -696,10 +826,13 @@ export struct ChatView {
             .borderRadius(10)
             .backgroundColor(C_CODE_BG)
             .margin({ bottom: 6 })
+            .onClick(() => {
+              this.previewUrl = Api.fileUrl(this.sid, f.path);
+            })
         } else {
           Text('📄 ' + f.name)
             .fontSize(13)
-            .fontColor(C_TEXT)
+            .fontColor(C_LINK)
             .backgroundColor(C_BUBBLE_A)
             .borderRadius(10)
             .padding({ left: 10, right: 10, top: 8, bottom: 8 })
@@ -707,6 +840,9 @@ export struct ChatView {
             .margin({ bottom: 6 })
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .onClick(() => {
+              this.openExternal(Api.fileUrl(this.sid, f.path), '打开文件失败');
+            })
         }
       }, (f: FileRef, i: number) => i.toString() + '|' + f.path)
       if ((m.caption ?? '').length > 0) {
@@ -730,6 +866,9 @@ export struct ChatView {
                 .objectFit(ImageFit.Cover)
                 .borderRadius(10)
                 .margin({ right: 4, bottom: 4 })
+                .onClick(() => {
+                  this.previewUrl = Api.embedUrl(this.sid, im.ref);
+                })
             }, (im: ImgRef) => im.ref)
           }
         }
@@ -745,6 +884,9 @@ export struct ChatView {
       .borderRadius(16)
       .alignItems(HorizontalAlign.Start)
       .constraintSize({ maxWidth: '86%' })
+      .gesture(LongPressGesture().onAction(() => {
+        this.copyText(m.text ?? '');
+      }))
     }
     .width('100%')
     .justifyContent(FlexAlign.End)
@@ -765,6 +907,9 @@ export struct ChatView {
       .border({ width: 1, color: C_BORDER })
       .alignItems(HorizontalAlign.Start)
       .constraintSize({ maxWidth: '92%' })
+      .gesture(LongPressGesture().onAction(() => {
+        this.copyText(m.text ?? '');
+      }))
     }
     .width('100%')
     .justifyContent(FlexAlign.Start)
@@ -808,7 +953,8 @@ export struct ChatView {
   }
 
   build() {
-    Column() {
+    Stack() {
+      Column() {
       Row() {
         Text('‹').fontSize(30).fontColor(C_TEXT).width(36).height(36).textAlign(TextAlign.Center)
           .onClick(() => {
@@ -835,6 +981,17 @@ export struct ChatView {
       .backgroundColor(C_PANEL)
       .border({ width: { bottom: 1 }, color: C_BORDER })
       .alignItems(VerticalAlign.Center)
+
+      if (this.pushBanner && !this.loading) {
+        Text('推送重连中，暂用轮询（约 0.9 秒刷新）')
+          .fontSize(11)
+          .fontColor(C_BUSY)
+          .width('100%')
+          .textAlign(TextAlign.Center)
+          .padding({ top: 2, bottom: 2 })
+          .backgroundColor(C_PANEL)
+          .border({ width: { bottom: 1 }, color: C_BORDER })
+      }
 
       if (this.loading) {
         Text('加载中…').fontSize(14).fontColor(C_MUTED).margin({ top: 40 })
@@ -1001,16 +1158,18 @@ export struct ChatView {
           .onClick(() => {
             this.pickFiles();
           })
-        TextInput({ text: this.inputText, placeholder: '给桌面端的这个会话发消息…' })
+        TextArea({ text: this.inputText, placeholder: '给桌面端的这个会话发消息…' })
           .placeholderColor(C_MUTED)
           .fontColor(C_TEXT)
           .backgroundColor(C_CODE_BG)
           .borderRadius(18)
           .layoutWeight(1)
-          .height(40)
+          .constraintSize({ minHeight: 40, maxHeight: 120 })
+          .fontSize(15)
           .margin({ left: 2, right: 8 })
           .onChange((v: string) => {
             this.inputText = v;
+            this.saveDraft();
           })
         Button(this.sending ? '发送中…' : '发送')
           .fontSize(14)
@@ -1026,10 +1185,28 @@ export struct ChatView {
       .width('100%')
       .padding({ left: 6, right: 10, top: 6, bottom: 8 })
       .backgroundColor(C_PANEL)
-      .alignItems(VerticalAlign.Center)
+      .alignItems(VerticalAlign.Bottom)
     }
     .width('100%')
     .height('100%')
     .backgroundColor(C_BG)
+
+      if (this.previewUrl.length > 0) {
+        Column() {
+          Image(this.previewUrl)
+            .width('100%')
+            .height('100%')
+            .objectFit(ImageFit.Contain)
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#E6000000')
+        .onClick(() => {
+          this.previewUrl = '';
+        })
+      }
+    }
+    .width('100%')
+    .height('100%')
   }
 }

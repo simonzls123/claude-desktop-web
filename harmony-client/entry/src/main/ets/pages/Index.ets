@@ -16,6 +16,7 @@ import { ChatView } from '../components/ChatView';
 import { DevWebView } from '../components/DevWebView';
 import { SessionList } from '../components/SessionList';
 import { C_ACCENT, C_BG, C_BORDER, C_CODE_BG, C_MUTED, C_PANEL, C_TEXT, C_USER_INK } from '../util/Theme';
+import { Diag } from '../util/Diag';
 
 const DEFAULT_BASE: string = 'http://192.168.1.100:8787';
 const DEFAULT_TOKEN: string = '';
@@ -51,6 +52,21 @@ struct Index {
   private pushRetry: number = 0;
   private pushTimer: number = -1;
   private lastSync: number = 0;
+  @State diagText: string = '';
+  @StorageProp('fgTick') @Watch('onWake') fgTick: number = 0;
+  @StorageProp('netTick') @Watch('onWake') netTick: number = 0;
+
+  // 回前台 / 网络变化：立即重建 SSE 推送并补拉一次，避免半开连接一直靠轮询兜底
+  onWake(): void {
+    hilog.info(0x0000, 'CDW', 'wake fg=%{public}d net=%{public}d view=%{public}s', this.fgTick, this.netTick, this.view);
+    if (this.view === 'settings' || this.view === 'devweb') {
+      return;
+    }
+    this.pushRetry = 0;
+    this.startPush();
+    this.lastSync = 0;
+    this.loadLayout();
+  }
 
   aboutToAppear(): void {
     this.init();
@@ -83,8 +99,10 @@ struct Index {
           return;
         }
         this.pushOn = false;
+        Diag.listPushOn = false;
         this.sse = null;
         hilog.warn(0x0000, 'CDW', 'list push closed: %{public}s', reason);
+        Diag.note('列表推送断开: ' + reason);
         if (reason.startsWith('http401') || reason.startsWith('http429')) {
           // 认证/限速失败不反复重试，交给 5s 轮询兜底
           return;
@@ -113,6 +131,7 @@ struct Index {
   private stopPush(): void {
     this.pushGen++;
     this.pushOn = false;
+    Diag.listPushOn = false;
     if (this.pushTimer >= 0) {
       clearTimeout(this.pushTimer);
       this.pushTimer = -1;
@@ -128,6 +147,7 @@ struct Index {
     hilog.info(0x0000, 'CDW', 'list push event=%{public}s len=%{public}d', ev, data.length);
     if (ev === 'hello') {
       this.pushOn = true;
+      Diag.listPushOn = true;
       this.pushRetry = 0;
       // 已连上/重连：若距上次同步超过 2s，回退到 /api/sessions 补齐
       if (Date.now() - this.lastSync > 2000) {
@@ -149,6 +169,7 @@ struct Index {
       this.archived = d.archived ?? [];
       this.hint = '';
       this.lastSync = Date.now();
+      Diag.lastListSyncAt = this.lastSync;
       this.trackStatus(this.layout);
       return;
     }
@@ -241,6 +262,7 @@ struct Index {
       this.archived = data.archived ?? [];
       this.hint = '';
       this.lastSync = Date.now();
+      Diag.lastListSyncAt = this.lastSync;
       this.trackStatus(this.layout);
     } catch (e) {
       this.hint = '连接失败: ' + (e as Error).message;
@@ -452,6 +474,7 @@ struct Index {
         .height(36)
         .textAlign(TextAlign.Center)
         .onClick(() => {
+          this.diagText = Diag.snapshot(Api.base);
           this.view = 'settings';
         })
     }
@@ -490,7 +513,8 @@ struct Index {
       .border({ width: { bottom: 1 }, color: C_BORDER })
       .alignItems(VerticalAlign.Center)
 
-      Column() {
+      Scroll() {
+        Column() {
         Text('服务器地址').fontSize(13).fontColor(C_MUTED).width('100%').margin({ bottom: 6 })
         TextInput({ text: this.baseInput, placeholder: 'http://<电脑IP>:8787' })
           .placeholderColor(C_MUTED)
@@ -586,12 +610,40 @@ struct Index {
           .width('100%')
           .margin({ top: 8 })
           .lineHeight(18)
+        Text('连接诊断（长按可复制）')
+          .fontSize(13)
+          .fontColor(C_MUTED)
+          .width('100%')
+          .margin({ top: 26, bottom: 6 })
+        Text(this.diagText.length > 0 ? this.diagText : Diag.snapshot(Api.base))
+          .fontSize(11.5)
+          .fontColor(C_TEXT)
+          .backgroundColor(C_CODE_BG)
+          .borderRadius(10)
+          .padding(10)
+          .width('100%')
+          .lineHeight(17)
+          .copyOption(CopyOptions.LocalDevice)
+        Button('刷新诊断')
+          .fontSize(13)
+          .height(34)
+          .borderRadius(17)
+          .margin({ top: 8, bottom: 20 })
+          .backgroundColor(C_PANEL)
+          .fontColor(C_TEXT)
+          .border({ width: 1, color: C_BORDER })
+          .onClick(() => {
+            this.diagText = Diag.snapshot(Api.base);
+          })
+        }
+        .width('100%')
+        .padding(18)
+        .alignItems(HorizontalAlign.Start)
       }
       .width('100%')
-      .padding(18)
-      .alignItems(HorizontalAlign.Start)
-
-      Blank()
+      .layoutWeight(1)
+      .align(Alignment.Top)
+      .scrollBar(BarState.Off)
     }
     .width('100%')
     .height('100%')
@@ -698,6 +750,9 @@ struct Index {
               archived: $archived,
               showArchived: $showArchived,
               doneList: $doneList,
+              onRefresh: (): Promise<void> => {
+                return this.loadLayout();
+              },
               onOpen: (sid: string, title: string) => {
                 this.markOpened(sid);
                 this.currentSid = sid;

@@ -10,6 +10,7 @@ import {
   SessionsResp,
   TranscriptResp
 } from './Models';
+import { Diag } from '../util/Diag';
 
 interface SessionBody {
   session: string;
@@ -40,12 +41,57 @@ interface NameBody {
   name: string;
 }
 
+interface ReqOpts {
+  readTimeout?: number;
+  retries?: number;
+}
+
+interface Attempt<T> {
+  ok: boolean;
+  value?: T;
+  err?: string;
+  retryable: boolean;
+}
+
 export class Api {
   static base: string = '';
   static token: string = '';
   static key: string = '';
 
-  static request<T>(path: string, method: http.RequestMethod, body?: string): Promise<T> {
+  static request<T>(path: string, method: http.RequestMethod, body?: string, opts?: ReqOpts): Promise<T> {
+    const readTimeout: number = opts !== undefined && opts.readTimeout !== undefined ? opts.readTimeout : 90000;
+    const isGet: boolean = method === http.RequestMethod.GET;
+    const retries: number = opts !== undefined && opts.retries !== undefined ? opts.retries : (isGet ? 1 : 0);
+    return new Promise<T>((resolve: (value: T) => void, reject: (reason: Error) => void) => {
+      let left: number = retries;
+      const run = (): void => {
+        Api.once<T>(path, method, body, readTimeout).then((r: Attempt<T>) => {
+          if (r.ok) {
+            resolve(r.value as T);
+            return;
+          }
+          const msg: string = r.err !== undefined ? r.err : '未知错误';
+          if (left > 0 && r.retryable) {
+            left--;
+            hilog.warn(0x0000, 'CDW', 'http %{public}s retry after failure: %{public}s', path, msg);
+            setTimeout(() => {
+              run();
+            }, 800);
+            return;
+          }
+          const cleanPath: string = path.split('?')[0];
+          Diag.note((isGet ? 'GET ' : 'POST ') + cleanPath + ' 失败: ' + msg);
+          reject(new Error(msg));
+        }).catch(() => {
+          reject(new Error('请求异常'));
+        });
+      };
+      run();
+    });
+  }
+
+  private static once<T>(path: string, method: http.RequestMethod, body: string | undefined,
+    readTimeout: number): Promise<Attempt<T>> {
     const req = http.createHttp();
     const header: Record<string, string> = { 'X-Token': Api.token, 'X-Key': Api.key };
     if (body !== undefined) {
@@ -55,38 +101,65 @@ export class Api {
       method: method,
       header: header,
       connectTimeout: 15000,
-      readTimeout: 90000,
+      readTimeout: readTimeout,
       expectDataType: http.HttpDataType.STRING
     };
     if (body !== undefined) {
       options.extraData = body;
     }
-    return new Promise<T>((resolve: (value: T) => void, reject: (reason: Error) => void) => {
+    return new Promise<Attempt<T>>((resolve: (value: Attempt<T>) => void, reject: (reason: Error) => void) => {
       req.request(Api.base + path, options).then((res: http.HttpResponse) => {
         const status: number = res.responseCode as number;
         const text: string = res.result as string;
         req.destroy();
         hilog.info(0x0000, 'CDW', 'http %{public}s -> %{public}d', path, status);
         if (status === 401) {
-          reject(new Error('访问码或长密钥不正确（401）'));
+          resolve({ ok: false, err: '访问码或长密钥不正确（401）', retryable: false });
+          return;
+        }
+        if (status === 429) {
+          resolve({ ok: false, err: '请求过于频繁（429），请稍后再试', retryable: false });
+          return;
+        }
+        if (status >= 500) {
+          resolve({ ok: false, err: '服务器错误 (HTTP ' + status.toString() + ')', retryable: true });
           return;
         }
         try {
-          resolve(JSON.parse(text) as T);
+          const v: T = JSON.parse(text) as T;
+          resolve({ ok: true, value: v, retryable: false });
         } catch (e) {
-          reject(new Error('响应格式错误 (HTTP ' + status + ')'));
+          resolve({ ok: false, err: '响应格式错误 (HTTP ' + status.toString() + ')', retryable: false });
         }
       }).catch((err: BusinessError) => {
         req.destroy();
         hilog.error(0x0000, 'CDW', 'http %{public}s FAIL code=%{public}d msg=%{public}s base=%{public}s',
           path, err.code, err.message ?? '', Api.base);
-        reject(new Error('网络错误(' + err.code + '): ' + (err.message ?? 'failed')));
+        resolve({ ok: false, err: Api.netHint(err.code, err.message ?? ''), retryable: true });
       });
     });
   }
 
+  private static netHint(code: number, msg: string): string {
+    const low: string = msg.toLowerCase();
+    if (code === 2300028 || low.indexOf('timeout') >= 0 || low.indexOf('timed out') >= 0) {
+      return '连接超时（' + code.toString() + '），请检查网络或服务器';
+    }
+    if (code === 2300006) {
+      return '域名解析失败（' + code.toString() + '），请检查网络';
+    }
+    if (code === 2300007) {
+      return '无法连接服务器（' + code.toString() + '）：地址不对或被拒绝';
+    }
+    if (code === 2300005) {
+      return '代理连接失败（' + code.toString() + '）';
+    }
+    return '网络错误(' + code.toString() + '): ' + (msg.length > 0 ? msg : 'failed');
+  }
+
   static ping(): Promise<OkResp> {
-    return Api.request<OkResp>('/api/ping', http.RequestMethod.GET);
+    const ro: ReqOpts = { readTimeout: 8000, retries: 0 };
+    return Api.request<OkResp>('/api/ping', http.RequestMethod.GET, undefined, ro);
   }
 
   static getLayout(): Promise<SessionsResp> {
@@ -118,7 +191,9 @@ export class Api {
       fout.push({ name: f.name, data_b64: f.data_b64 });
     }
     const body: SendBody = { session: sid, text: text, images: imgs, files: fout };
-    return Api.request<SendResp>('/api/send', http.RequestMethod.POST, JSON.stringify(body));
+    // 带附件/图片时请求体可能几十 MB，弱网下传输较慢：单独放宽读超时（不自动重试，避免重复发送）
+    const ro: ReqOpts = { readTimeout: 180000, retries: 0 };
+    return Api.request<SendResp>('/api/send', http.RequestMethod.POST, JSON.stringify(body), ro);
   }
 
   static stopSess(sid: string): Promise<SendResp> {
@@ -133,7 +208,8 @@ export class Api {
 
   static newSession(ws: string, text: string): Promise<NewResp> {
     const body: NewBody = { ws: ws, text: text };
-    return Api.request<NewResp>('/api/new', http.RequestMethod.POST, JSON.stringify(body));
+    const ro: ReqOpts = { readTimeout: 120000 };
+    return Api.request<NewResp>('/api/new', http.RequestMethod.POST, JSON.stringify(body), ro);
   }
 
   static getActions(): Promise<ActionsResp> {
