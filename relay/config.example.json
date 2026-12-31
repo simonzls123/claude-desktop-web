@@ -1,0 +1,7 @@
+{
+  "user": "claude-relay",
+  "host": "your.server.example",
+  "key": "relay_key",
+  "known_hosts": "known_hosts",
+  "forward": "127.0.0.1:8787:127.0.0.1:8787"
+}

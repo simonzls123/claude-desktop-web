@@ -1,0 +1,14 @@
+export const C_BG: string = '#FAF9F5';
+export const C_PANEL: string = '#FFFFFF';
+export const C_TEXT: string = '#1F1E1C';
+export const C_MUTED: string = '#7A756A';
+export const C_BORDER: string = '#E6E2D8';
+export const C_ACCENT: string = '#C96442';
+export const C_BUSY: string = '#C98A2B';
+export const C_OK: string = '#3F8F5C';
+export const C_OFF: string = '#9A958C';
+export const C_BUBBLE_A: string = '#FFFFFF';
+export const C_USER_INK: string = '#FFFFFF';
+export const C_CODE_BG: string = '#F1EEE6';
+export const C_TAG_BG: string = '#EFEBE1';
+export const C_LINK: string = '#2F6FDE';

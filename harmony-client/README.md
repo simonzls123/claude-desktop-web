@@ -1,0 +1,61 @@
+# Claude 桌面 · 鸿蒙原生客户端（HarmonyOS 7 / ArkTS）
+
+配合 `claude-desktop-web` 桥使用的**原生 App**（ArkUI，不是 WebView 嵌网页）。
+通过桥的 HTTP 接口实现：会话树（分组/工作区/子会话折叠）、搜索、聊天（Markdown 渲染、图片/附件显示）、
+发送/停止、发图（相册选图）、按工作区新建会话、审批按钮、连接设置（服务器地址 + 令牌，本地保存）。
+
+## 目录结构
+
+```
+harmony-client/
+├── AppScope/                     应用级配置与图标
+├── build-profile.json5           工程构建配置（SDK 版本 5.0.0(12)，新 IDE 打开可直接升级）
+├── hvigorfile.ts / hvigor/       构建脚本
+├── oh-package.json5
+└── entry/
+    ├── build-profile.json5
+    ├── hvigorfile.ts / oh-package.json5
+    └── src/main/
+        ├── module.json5          权限(INTERNET)、入口 Ability、网络明文配置
+        ├── resources/            字符串、颜色、图标、network_config.json
+        └── ets/
+            ├── entryability/EntryAbility.ets
+            ├── pages/Index.ets           入口页：设置 / 会话列表 / 聊天 三态切换 + 新建会话弹窗
+            ├── components/SessionList.ets 会话树（折叠、搜索、＋新建）
+            ├── components/ChatView.ets    聊天页（轮询、Markdown、图片、发图、停止、审批条）
+            ├── model/Models.ets / Api.ets 数据类型与 HTTP 封装（对接 /api/*）
+            └── util/Theme.ets / Fmt.ets / Md.ets  主题色、时间与统计、Markdown 解析
+```
+
+## 在 DevEco Studio 里安装到手机（一次性步骤）
+
+1. 安装 **DevEco Studio**（华为开发者官网下载，HarmonyOS 5+/6+/7 对应版本即可），首次启动按提示装好 HarmonyOS SDK。
+2. `File → Open` 打开本 `harmony-client` 文件夹，等待右下角 sync 完成。
+   - 若提示 `compatibleSdkVersion` / hvigor 模型版本需要升级，点 **Sync / Upgrade** 接受即可。
+3. 配置签名：`File → Project Structure → Signing Configs`，勾选 **Automatically generate signature**，登录你的华为账号（需实名认证的开发账号，免费）。调试证书只会绑定你连着的那台手机。
+4. 手机端：开启**开发者模式**（设置→关于手机→连点版本号），`系统和更新 → 开发人员选项` 里打开 **USB 调试**（或用 DevEco 的无线调试），USB 连电脑并在手机上确认授权。
+5. 顶栏选设备为你手机、模块 `entry`，点 **Run ▶**。首次编译打包 `.hap` 并安装到手机。
+
+> 没签名的手机会拒装；自动签名就是官方给"自己开发的软件装到自己手机"的通道，不需要上架应用市场。
+
+## 首次打开 App
+
+- 首次打开服务器地址为示例占位（`http://192.168.1.100:8787`），访问码与长密钥请按桥的 `state.json` 里的 `token` / `key` 填写。
+- 右上角 ⚙ 可修改：手机与电脑在同一局域网时直接填 `http://<电脑IP>:8787`；
+  可用自己的 HTTPS 入口（如反向代理 / 阿里云中转，见 `relay/README.md`）填该地址 + 同样的访问码和长密钥。
+- 点「保存并连接」进入会话列表。
+- 设置页底部「调试网页」：填电脑上开发服务器端口（Vite 默认 5173），点「打开调试网页」会在 **App 内置的 ArkWeb 调试页**（`components/DevWebView.ets`）打开
+  `<当前配置的服务器地址>/web/<端口>/?t=…&k=…`（配阿里云走阿里云 HTTPS，配局域网走局域网），经桥转发到电脑 `127.0.0.1:<端口>`。
+  DevWebView 用文档启动脚本（`runJavaScriptOnDocumentStart`）改写页面发出的 fetch/XHR/WebSocket/EventSource：
+  同源 `/api/...` 等路径与 `localhost:<任意端口>` 的 API 调用都改写到 `/web/<端口>/...` 经当前服务器转发（如 Vite `/api` 再代理到后端），
+  因此不只是打开一个静态 URL，页面里的接口调用也能通；绝对路径静态资源与 HMR WebSocket 同样经桥/ cookie 路由。
+- 聊天消息里的链接可直接点击：`http://localhost:<端口>/...`、`http://127.0.0.1:<端口>/...`、`devweb://<端口>/...`、`/web/<端口>/...`
+  会在 App 内置 DevWebView 中打开（配阿里云走阿里云，配局域网走局域网）；指向 8787 的本机地址改写为 `<base>/...`；
+  其它 `http(s)` 外链仍交给系统浏览器。网页版 `web/index.html` 也支持把 localhost 链接改写为 `/web/<端口>/`（系统浏览器打开，同源 `/api/...` 靠桥的 dev cookie 路由）。
+
+## 说明
+
+- 发送/停止/新建/审批/发图走的都是桥的接口，桌面端锁屏时纯文字发送会自动走 UIA 兜底（发图仍需电脑解锁）。
+- App 目前前台轮询（900ms），未接华为 Push（后台推送需服务端 + Push Kit，可后续再加）。
+- **编译状态**：已在本机用 DevEco Studio 26.0.1.470（内置 HarmonyOS 26.0.1 / API 26 SDK）命令行编译通过，产物 `entry/build/default/outputs/default/entry-default-unsigned.hap`。复现：`build.bat`（或 `hvigorw.bat --mode module -p product=default assembleHap --no-daemon`，需设 `DEVECO_SDK_HOME=D:\DevEcoStudio\sdk`、`JAVA_HOME=D:\DevEcoStudio\jbr`）。
+- 装机：`.hap` 必须签名后经 hdc（USB 或同网"无线调试"）安装——在 DevEco 里登录华为账号 → 勾选 Automatically generate signature（自动签名）→ Run；或自动签名生成配置后命令行 `hdc install` 已签名的 hap。直接发 `.hap` 文件给手机无法安装。

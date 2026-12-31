@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Claude 桌面鸿蒙客户端"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "手机控制电脑上的 Claude 桌面端"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Claude 桌面"
+    }
+  ]
+}

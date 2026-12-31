@@ -1,0 +1,8 @@
+{
+  "modelVersion": "5.0.0",
+  "description": "Claude 桌面 Web 桥的鸿蒙原生客户端",
+  "dependencies": {
+  },
+  "devDependencies": {
+  }
+}

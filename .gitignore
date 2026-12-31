@@ -1,0 +1,35 @@
+# ===== 本地密钥 / 配置 / 日志（绝不入库）=====
+/state.json
+*.log
+/__pycache__/
+*.pyc
+
+# ===== relay 本地文件（自行生成/保管）=====
+/relay/config.json
+/relay/relay_key
+/relay/relay_key.pub
+/relay/known_hosts
+/relay/ems_deploy
+/relay/*.log
+/relay/*.log.1
+/relay/__pycache__/
+# 已停用的 Headscale/DERP 内网方案（仅本地保留作回滚）
+/relay/headscale-config.yaml
+/relay/nginx-headscale-8443.conf
+/relay/server/
+
+# ===== HarmonyOS 构建产物 / IDE / 签名 =====
+/harmony-client/.hvigor/
+/harmony-client/.idea/
+/harmony-client/.sign/
+/harmony-client/build.log
+/harmony-client/entry/build/
+/harmony-client/oh_modules/
+/harmony-client/node_modules/
+/harmony-client/local.properties
+*.hap
+*.p12
+*.cer
+*.p7b
+*.csr
+*.pem
