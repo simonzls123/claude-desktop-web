@@ -3,6 +3,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import {
   ActionsResp,
+  AttachFile,
   NewResp,
   OkResp,
   SendResp,
@@ -18,10 +19,16 @@ interface SendImage {
   data_b64: string;
 }
 
+interface SendFile {
+  name: string;
+  data_b64: string;
+}
+
 interface SendBody {
   session: string;
   text: string;
   images: SendImage[];
+  files: SendFile[];
 }
 
 interface NewBody {
@@ -101,12 +108,16 @@ export class Api {
     );
   }
 
-  static send(sid: string, text: string, images: string[]): Promise<SendResp> {
+  static send(sid: string, text: string, images: string[], files: AttachFile[]): Promise<SendResp> {
     const imgs: SendImage[] = [];
     for (const b of images) {
       imgs.push({ data_b64: b });
     }
-    const body: SendBody = { session: sid, text: text, images: imgs };
+    const fout: SendFile[] = [];
+    for (const f of files) {
+      fout.push({ name: f.name, data_b64: f.data_b64 });
+    }
+    const body: SendBody = { session: sid, text: text, images: imgs, files: fout };
     return Api.request<SendResp>('/api/send', http.RequestMethod.POST, JSON.stringify(body));
   }
 

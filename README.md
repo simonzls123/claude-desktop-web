@@ -19,7 +19,7 @@
 - **聊天**：Markdown 渲染（标题、列表、表格、代码块、链接可点）、Claude 发来的图片/文件、用户发送的图片、停止按钮、审批按钮（Allow / Deny）。
 - **thinking 过程块**：同一 assistant 回合的多个 thinking 合并为一条可折叠「思考过程」块（弱化灰字，默认折叠时单行预览**最新**思考内容末尾（按显示宽度自适应一屏，半角/全角计宽），点击展开全文、默认跟随到底部看最新，可长按复制/滚动；超长截断保留首尾，单块 ≤ 约 3k 字）；旧会话（无 thinking）不受影响。
 - **实时推送（SSE）**：`GET /api/events` 长连接推送指定会话的 transcript 增量与会话列表/状态变化（实测文件落盘到手机显示约 0.1~1s）；事件带 `id`/`seq`/`start`/`total` 偏移，断线自动重连后回退到 `/api/transcript?after=` 补齐；推送不可用时自动降级回原有轮询（聊天 900ms、列表 5s），另保留低频安全兜底。
-- **发送与控制**：发送文本或图片（相册选图 → 压缩 → 粘贴进输入框）、停止生成、按工作区新建会话（可带首句）、桌面端打开指定会话。
+- **发送与控制**：发送文本、图片（相册选图 → 压缩 → 粘贴进输入框）或**任意文件附件**（最多 6 个、单个 ≤ 20MB、总大小约 ≤ 30MB：桥把附件落到本机临时目录，再经桌面输入框「+」菜单 →「Add files or photos」挂成真正的附件，和手动选择文件效果一致）、停止生成、按工作区新建会话（可带首句）、桌面端打开指定会话。
 - **两层验证**：访问码（`token`）+ 长密钥（`key`）必须同时正确（请求头 `X-Token`/`X-Key` 或查询参数 `?t=&k=`），每 IP 认证失败限速。
 - **调试网页转发 `/web/<端口>/`**：手机直接打开电脑上跑着的开发服务器页面（Vite 等，任意 1024–65535 端口），页面里的同源 `/api/...`、`localhost:<其它端口>` 调用、WebSocket(HMR) 一并转发；App 内置 ArkWeb 调试页用文档启动脚本改写页面请求；聊天里出现 `http://localhost:<端口>/...` 可直接点击打开。
 - **离线/自启**：桥与中继隧道可开机自启（启动文件夹 VBS + `wscript` 隐藏运行），日志写入 `bridge.log` / `relay/relay.log`。
@@ -151,10 +151,10 @@ claude-desktop-web/
 | `GET /api/transcript` | `session=<sid>`、`after=<已读条数>`；或 `before=<起始下标>`+`limit=<条数>` 向上加载更早消息（默认/最大窗口 60/200 条） | 增量读取会话消息：`{total, start, messages, session, status, hasEarlier}`；消息 `kind` 为 `text` / `files` / `thinking`。`thinking` 是同一 assistant 回合合并后的思考块：`text`（超 3000 字截断保留首尾）、`parts`（合并段数）、`chars`（原文总字数）、`truncated`。`after` 与 `start`/`total` 为服务端条目下标，客户端用 `base + msgs.length` 续读 |
 | `GET /api/events` | `session=<sid>`（订阅该会话 transcript 增量，可选）、`sessions=0`（不订阅会话列表，默认订阅）、`t`/`k`（或 `X-Token`/`X-Key` 头） | SSE 推送（`text/event-stream`，chunked 长连接）。事件：`hello` `{seq, epoch, sessionsVersion, session?, total?, status?, title?}`；`transcript` `{seq, session, start, total, messages, status, title, reset?}`（覆盖 `[start, total)` 切片，含合并 thinking 块的原地更新）；`sessions` `{seq, version, layout, archived}`；`resync`（慢消费者积压后要求重取）。每帧带 `id: <epoch>-<seq>`；每 10s 发送 `: hb` 注释心跳保活（nginx `proxy_read_timeout 300s`）；重连后客户端按 hello/`after=` 补齐 |
 | `GET /api/state` | — | 桌面端 UI 状态：`{ok, active_sid, active_title, has_prompt, has_stop, prompt, foreground}` |
-| `POST /api/send` | `{session, text, images?: [{data_b64}]}` | 向指定会话发送（纯文本上限 20000 字）；图片会先落临时文件再粘贴进输入框 |
+| `POST /api/send` | `{session, text, images?: [{data_b64}], files?: [{name, data_b64}]}` | 向指定会话发送（纯文本上限 20000 字）；图片会先落临时文件再粘贴进输入框；附件由桥存入 `%TEMP%\claude-desktop-web-uploads` 后经桌面端「Add files or photos」挂成附件（最多 6 个、单个 ≤ 20MB、请求体上限约 55MB） |
 | `POST /api/stop` | `{session}` | 点击桌面端 Stop 停止生成 |
 | `POST /api/open` | `{session}` | 在桌面端侧栏切换/打开该会话 |
-| `POST /api/new` | `{ws, text?, images?}` | 在指定工作区新建会话并可选发送首句 |
+| `POST /api/new` | `{ws, text?, images?, files?}` | 在指定工作区新建会话并可选发送首句（同样支持图片与附件） |
 | `GET /api/actions` | — | 当前可点击的审批按钮名称：`{ok, actions: ["Allow", ...]}` |
 | `POST /api/click` | `{name}` | 点击审批按钮 |
 | `GET /api/file` | `session`、`path`、`t`、`k` | 读取会话里的附件/图片（仅允许该会话消息引用过的路径） |

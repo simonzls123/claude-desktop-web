@@ -24,6 +24,7 @@ import secrets
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1213,6 +1214,10 @@ def ensure_active(sess):
 
 
 MAX_IMAGES = 6
+MAX_FILES = 6
+MAX_FILE_B64 = 28_000_000      # 单个附件 base64 上限（原始约 20MB）
+MAX_SEND_BODY = 55_000_000     # /api/send 请求体上限（nginx client_max_body_size 60m）
+UPLOAD_DIR = os.path.join(tempfile.gettempdir(), "claude-desktop-web-uploads")
 
 
 def _clean_images(images):
@@ -1236,10 +1241,124 @@ def _clean_images(images):
     return out
 
 
-def send_to_session(sid, text, images=None):
+def _clean_files(files):
+    """[{'name','data_b64'}] -> 校验并清洗文件名后的列表。"""
+    out = []
+    if not isinstance(files, list):
+        return out
+    for f in files[:MAX_FILES]:
+        if not isinstance(f, dict):
+            continue
+        data = f.get("data_b64") or ""
+        if not isinstance(data, str):
+            continue
+        if data.startswith("data:"):
+            data = data.split(",", 1)[-1]
+        data = re.sub(r"\s+", "", data)
+        if not data or len(data) > MAX_FILE_B64:
+            continue
+        if not re.match(r"^[A-Za-z0-9+/=]+$", data[:200]):
+            continue
+        name = f.get("name") or "file"
+        if not isinstance(name, str):
+            name = "file"
+        name = name.replace("\\", "/").rsplit("/", 1)[-1]
+        name = re.sub(r'[\x00-\x1f<>:"/\\|?*]', "_", name).strip(" .")
+        if not name:
+            name = "file"
+        if len(name) > 100:
+            base, dot, ext = name.rpartition(".")
+            if dot and len(ext) <= 16:
+                name = base[:100 - len(ext) - 1] + "." + ext
+            else:
+                name = name[:100]
+        out.append({"name": name, "data_b64": data})
+    return out
+
+
+def _save_uploads(files):
+    """把附件写入本机临时目录，返回完整路径列表（供桌面端“Add files or photos”对话框挂载）。"""
+    paths = []
+    if not files:
+        return paths
+    try:
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        cutoff = time.time() - 3 * 86400
+        for fn in os.listdir(UPLOAD_DIR):
+            fp = os.path.join(UPLOAD_DIR, fn)
+            try:
+                if os.path.isfile(fp) and os.path.getmtime(fp) < cutoff:
+                    os.remove(fp)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for i, f in enumerate(files):
+        try:
+            raw = base64.b64decode(f["data_b64"])
+        except Exception:
+            continue
+        path = os.path.join(UPLOAD_DIR, "%s_%d_%s" % (stamp, i + 1, f["name"]))
+        try:
+            with open(path, "wb") as fh:
+                fh.write(raw)
+        except OSError:
+            continue
+        paths.append(path)
+    return paths
+
+
+_ATTACH_ERR_HINTS = {
+    "attach_button_not_found": "桌面输入框旁找不到 + 菜单按钮",
+    "attach_menu_item_not_found": "找不到 Add files or photos 菜单项",
+    "attach_dialog_not_found": "桌面端没有弹出文件选择框（可能被别的窗口遮挡）",
+    "attach_dialog_controls_not_found": "文件对话框结构不符合预期",
+    "attach_dialog_not_closed": "文件对话框未能确认关闭",
+    "attach_lost_text": "挂载附件后输入框文字丢失",
+    "no_prompt": "找不到输入框",
+}
+
+
+def _send_via_helper(text, imgs, fcs, timeout=None):
+    payload = {"cmd": "send", "text_b64": b64(text)}
+    if imgs:
+        payload["images_b64"] = imgs
+    fpaths = []
+    if fcs:
+        fpaths = _save_uploads(fcs)
+        if len(fpaths) != len(fcs):
+            return None, {"ok": False, "error": "附件保存失败（临时目录不可写或数据损坏）"}
+        payload["files"] = fpaths
+    if timeout is None:
+        timeout = 60 + 6 * len(imgs) + 20 * len(fpaths) + 4 * len(fcs)
+    r = helper.call(payload, timeout=timeout)
+    return r, None
+
+
+def _send_error(r):
+    det = {"prompt": unb64(r.get("prompt_b64")), "foreground": r.get("foreground"),
+           "images_pasted": r.get("images_pasted")}
+    fgi = unb64(r.get("fg_b64"))
+    if fgi:
+        det["foreground_window"] = fgi
+    err = r.get("err") or "unknown"
+    if err == "cannot_focus":
+        msg = "桌面窗口切不到前台" + ("（当前前台窗口: %s）" % fgi if fgi else "") + "；若电脑锁屏或弹了权限框，请先解除后重试"
+        return {"ok": False, "error": "发送失败: " + msg, "detail": det}
+    if err.startswith("attach_failed:"):
+        sub = err.split(":", 1)[1]
+        return {"ok": False, "error": "附件挂载失败: %s" % _ATTACH_ERR_HINTS.get(sub, sub), "detail": det}
+    if err == "attach_lost_text":
+        return {"ok": False, "error": "附件挂载后输入框文字丢失，未发送（已粘贴文字被清除）", "detail": det}
+    return {"ok": False, "error": "发送失败: %s" % err, "detail": det}
+
+
+def send_to_session(sid, text, images=None, files=None):
     text = (text or "").strip()
     imgs = _clean_images(images)
-    if not text and not imgs:
+    fcs = _clean_files(files)
+    if not text and not imgs and not fcs:
         return {"ok": False, "error": "消息为空"}
     sess = find_session(sid)
     if not sess:
@@ -1247,23 +1366,13 @@ def send_to_session(sid, text, images=None):
     ok, info = ensure_active(sess)
     if not ok:
         return {"ok": False, "error": info}
-    payload = {"cmd": "send", "text_b64": b64(text)}
-    if imgs:
-        payload["images_b64"] = imgs
-    r = helper.call(payload, timeout=60 + 6 * len(imgs))
+    r, early = _send_via_helper(text, imgs, fcs)
+    if early is not None:
+        return early
     if not r.get("ok"):
-        det = {"prompt": unb64(r.get("prompt_b64")), "foreground": r.get("foreground"),
-               "images_pasted": r.get("images_pasted")}
-        fgi = unb64(r.get("fg_b64"))
-        if fgi:
-            det["foreground_window"] = fgi
-        err = r.get("err") or "unknown"
-        if err == "cannot_focus":
-            msg = "桌面窗口切不到前台" + ("（当前前台窗口: %s）" % fgi if fgi else "") + "；若电脑锁屏或弹了权限框，请先解除后重试"
-            return {"ok": False, "error": "发送失败: " + msg, "detail": det}
-        return {"ok": False, "error": "发送失败: %s" % err, "detail": det}
+        return _send_error(r)
     return {"ok": True, "via": info, "method": r.get("via") or "keys", "prompt_cleared": bool(r.get("prompt_cleared")),
-            "has_stop": bool(r.get("has_stop")), "images": len(imgs)}
+            "has_stop": bool(r.get("has_stop")), "images": len(imgs), "files": len(fcs)}
 
 
 # ---------------------------------------------------------------- HTTP
@@ -1938,20 +2047,23 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/send":
             try:
                 length = int(self.headers.get("Content-Length") or "0")
-                if length <= 0 or length > 40_000_000:
+                if length <= 0 or length > MAX_SEND_BODY:
                     self._json(400, {"ok": False, "error": "bad length"})
                     return
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
                 sid = body.get("session") or ""
                 text = body.get("text") or ""
                 images = body.get("images") or []
+                files = body.get("files") or []
                 if len(text) > 20000:
                     self._json(400, {"ok": False, "error": "消息过长（上限 20000 字）"})
                     return
-                res = send_to_session(sid, text, images)
-                sys.stdout.write("[%s] send session=%s len=%d imgs=%d -> %s\n" % (
+                res = send_to_session(sid, text, images, files)
+                sys.stdout.write("[%s] send session=%s len=%d imgs=%d files=%d -> %s\n" % (
                     time.strftime("%H:%M:%S"), sid[:20], len(text),
-                    len(images) if isinstance(images, list) else 0, json.dumps(res, ensure_ascii=False)[:300]))
+                    len(images) if isinstance(images, list) else 0,
+                    len(files) if isinstance(files, list) else 0,
+                    json.dumps(res, ensure_ascii=False)[:300]))
                 sys.stdout.flush()
                 self._json(200, res)
             except Exception as e:
@@ -1985,6 +2097,7 @@ class Handler(BaseHTTPRequestHandler):
                 ws = (body.get("ws") or "").strip()
                 text = body.get("text") or ""
                 images = body.get("images") or []
+                files = body.get("files") or []
                 if not ws:
                     self._json(400, {"ok": False, "error": "缺少工作区"})
                     return
@@ -2000,12 +2113,13 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 sid = r.get("sid") or ""
                 imgs = _clean_images(images)
+                fcs = _clean_files(files)
                 sent = False; send_res = None
-                if text.strip() or imgs:
-                    payload = {"cmd": "send", "text_b64": b64(text)}
-                    if imgs:
-                        payload["images_b64"] = imgs
-                    r2 = helper.call(payload, timeout=60 + 6 * len(imgs))
+                if text.strip() or imgs or fcs:
+                    r2, early = _send_via_helper(text, imgs, fcs)
+                    if early is not None:
+                        self._json(200, {"ok": False, "error": early.get("error")})
+                        return
                     sent = bool(r2.get("ok"))
                     send_res = {"ok": sent, "err": r2.get("err")}
                     if not sent and not sid:

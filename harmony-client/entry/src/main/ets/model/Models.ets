@@ -51,6 +51,12 @@ export interface FileRef {
   image: boolean;
 }
 
+export interface AttachFile {
+  name: string;
+  size: number;
+  data_b64: string;
+}
+
 export interface Msg {
   role: string;
   kind: string;

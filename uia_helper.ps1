@@ -23,6 +23,48 @@ public static class W32 {
   [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
   [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, System.Text.StringBuilder sb, int n);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+}
+
+public static class W32Dlg {
+  public delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr p, EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, System.Text.StringBuilder sb, int n);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder sb, int n);
+  [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")] public static extern IntPtr SendMessageText(IntPtr h, uint msg, IntPtr w, string l);
+  public static System.Collections.Generic.List<IntPtr> Dialogs() {
+    var list = new System.Collections.Generic.List<IntPtr>();
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      if (!IsWindowVisible(h)) return true;
+      var sb = new System.Text.StringBuilder(64);
+      GetClassName(h, sb, 64);
+      if (sb.ToString() != "#32770") return true;
+      var tb = new System.Text.StringBuilder(256);
+      GetWindowText(h, tb, 256);
+      string t = tb.ToString();
+      if (t == "Open" || t.IndexOf("Open") >= 0 || t == "\u6253\u5f00" || t.IndexOf("\u6253\u5f00") >= 0) list.Add(h);
+      return true;
+    }, IntPtr.Zero);
+    return list;
+  }
+  public static IntPtr FindChild(IntPtr parent, int id, string cls) {
+    IntPtr found = IntPtr.Zero;
+    EnumChildWindows(parent, delegate(IntPtr h, IntPtr l) {
+      if (GetDlgCtrlID(h) == id) {
+        var sb = new System.Text.StringBuilder(64);
+        GetClassName(h, sb, 64);
+        if (sb.ToString() == cls) { found = h; return false; }
+      }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
 }
 "@
 
@@ -209,6 +251,86 @@ function Try-UiaFallback($winEl, [string]$text) {
   } catch { return $null }
 }
 
+function Attach-Files($winEl, $edit, [string[]]$paths) {
+  # Attach arbitrary files through the composer "+" menu -> "Add files or photos" -> native Open dialog.
+  $doc = Get-Root $winEl
+  if ($null -eq $doc) { return @{ ok = $false; err = 'no_doc' } }
+  $pm = Get-MainProc
+  if ($null -ne $pm) { $null = Focus-Win $pm }
+  Start-Sleep -Milliseconds 120
+  $add = $null
+  foreach ($nm in @('Add', 'Add files or photos', ([string][char]0x6DFB + [char]0x52A0))) {
+    $c1 = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Button)
+    $c2 = New-Object System.Windows.Automation.PropertyCondition($AE::NameProperty, $nm)
+    $add = $doc.FindFirst($TS::Descendants, (New-Object System.Windows.Automation.AndCondition($c1, $c2)))
+    if ($null -ne $add) { break }
+  }
+  if ($null -eq $add) { return @{ ok = $false; err = 'attach_button_not_found' } }
+  $before = @([W32Dlg]::Dialogs() | ForEach-Object { $_.ToInt64() })
+  $ec = $null
+  $opened = $false
+  try {
+    $ec = $add.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+    if ($ec.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) { $ec.Collapse(); Start-Sleep -Milliseconds 150 }
+    $ec.Expand()
+    $opened = $true
+  } catch {}
+  if (-not $opened) {
+    try { $add.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); $opened = $true } catch {}
+  }
+  if (-not $opened) { return @{ ok = $false; err = 'attach_menu_open_failed' } }
+  Start-Sleep -Milliseconds 500
+  $miCond = New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::MenuItem)
+  $wantItem = @('Add files', 'Add file', ([string][char]0x6DFB + [char]0x52A0 + [char]0x6587 + [char]0x4EF6))
+  $mi = $null
+  foreach ($m in $AE::RootElement.FindAll($TS::Descendants, $miCond)) {
+    $n = $m.Current.Name
+    if ($null -eq $n) { continue }
+    foreach ($w in $wantItem) { if ($n -like ($w + '*')) { $mi = $m; break } }
+    if ($null -ne $mi) { break }
+  }
+  if ($null -eq $mi) { try { if ($null -ne $ec) { $ec.Collapse() } } catch {}; return @{ ok = $false; err = 'attach_menu_item_not_found' } }
+  try { $mi.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch {}
+  $dlg = [IntPtr]::Zero
+  for ($i = 0; $i -lt 32; $i++) {
+    Start-Sleep -Milliseconds 250
+    foreach ($h in [W32Dlg]::Dialogs()) { if ($before -notcontains $h.ToInt64()) { $dlg = $h; break } }
+    if ($dlg -ne [IntPtr]::Zero) { break }
+  }
+  if ($dlg -eq [IntPtr]::Zero) { return @{ ok = $false; err = 'attach_dialog_not_found' } }
+  # locate filename edit (id 1148, class Edit) and Open button (id 1) via Win32
+  $hEdit = [IntPtr]::Zero; $hOpen = [IntPtr]::Zero
+  for ($i = 0; $i -lt 20; $i++) {
+    $hEdit = [W32Dlg]::FindChild($dlg, 1148, 'Edit')
+    $hOpen = [W32Dlg]::FindChild($dlg, 1, 'Button')
+    if ($hEdit -ne [IntPtr]::Zero -and $hOpen -ne [IntPtr]::Zero) { break }
+    Start-Sleep -Milliseconds 200
+  }
+  if ($hEdit -eq [IntPtr]::Zero -or $hOpen -eq [IntPtr]::Zero) {
+    [W32Dlg]::PostMessage($dlg, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    return @{ ok = $false; err = 'attach_dialog_controls_not_found' }
+  }
+  $quoted = (($paths | ForEach-Object { '"' + ($_ -replace '"', '') + '"' }) -join ' ')
+  [W32Dlg]::SendMessageText($hEdit, 0x000C, [IntPtr]::Zero, $quoted) | Out-Null
+  Start-Sleep -Milliseconds 250
+  [W32Dlg]::PostMessage($hOpen, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+  $closedOk = $false
+  for ($i = 0; $i -lt 60; $i++) {
+    Start-Sleep -Milliseconds 250
+    if (-not [W32Dlg]::IsWindow($dlg) -or -not [W32Dlg]::IsWindowVisible($dlg)) { $closedOk = $true; break }
+  }
+  if (-not $closedOk) {
+    [W32Dlg]::PostMessage($dlg, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+    return @{ ok = $false; err = 'attach_dialog_not_closed' }
+  }
+  Start-Sleep -Milliseconds 600
+  $p3 = Get-MainProc
+  if ($null -ne $p3) { $null = Focus-Win $p3 }
+  try { $edit.SetFocus() } catch {}
+  Start-Sleep -Milliseconds 150
+  return @{ ok = $true; count = $paths.Count }
+}
+
 function Handle($req) {
   $cmd = $req.cmd
   if ($cmd -eq 'ping') { return @{ ok = $true; ready = $true } }
@@ -312,7 +434,8 @@ function Handle($req) {
       if (-not $fgOk) {
         $fgi = Get-FgInfo
         $hasImgs = ($null -ne $req.images_b64 -and @($req.images_b64).Count -gt 0)
-        if (-not $hasImgs -and $text.Length -gt 0) {
+        $hasFiles0 = ($null -ne $req.files -and @($req.files).Count -gt 0)
+        if (-not $hasImgs -and -not $hasFiles0 -and $text.Length -gt 0) {
           $fb = Try-UiaFallback $winEl $text
           if ($null -ne $fb) { return $fb }
         }
@@ -362,6 +485,20 @@ function Handle($req) {
           }
           if (-not $pasted) {
             return @{ ok = $false; err = 'paste_failed'; prompt_b64 = (B64 $cur); foreground = [bool]$fgOk }
+          }
+        }
+        # 2a) attach arbitrary files: composer "+" menu -> "Add files or photos" -> native Open dialog
+        $files = @()
+        if ($req.files) { $files = @($req.files | Where-Object { $_ }) }
+        if ($files.Count -gt 0) {
+          $ar = Attach-Files $winEl $edit ([string[]]$files)
+          if (-not $ar.ok) { return @{ ok = $false; err = ('attach_failed:' + $ar.err); foreground = [bool]$fgOk } }
+          Start-Sleep -Milliseconds 250
+          if ($headN.Length -gt 0) {
+            $curF = ((CleanText (Get-PromptValue $edit)) -replace "\s+", "")
+            if ($curF.Length -eq 0 -or -not $curF.Contains($headN)) {
+              return @{ ok = $false; err = 'attach_lost_text'; prompt_b64 = (B64 $curF); foreground = [bool]$fgOk }
+            }
           }
         }
         # 2b) attach images: clipboard bitmap -> Ctrl+V (keeps the typed text in the composer)
@@ -492,6 +629,35 @@ function Handle($req) {
         return @{ ok = $false; err = 'invoke_failed'; err_text = $_.Exception.Message }
       }
       return @{ ok = $true }
+    }
+    'attach_test' {
+      $editT = Get-Prompt $winEl
+      if ($null -eq $editT) { return @{ ok = $false; err = 'no_prompt' } }
+      $pathsT = @()
+      foreach ($pb in @($req.paths_b64)) { if ($pb) { $pathsT += (UnB64 $pb) } }
+      if ($pathsT.Count -eq 0) { return @{ ok = $false; err = 'no_paths' } }
+      $pFg = Get-MainProc
+      $fgT = $false
+      if ($null -ne $pFg) { $fgT = Focus-Win $pFg }
+      try { $editT.SetFocus() } catch {}
+      Start-Sleep -Milliseconds 150
+      $res = Attach-Files $winEl $editT ([string[]]$pathsT)
+      $names = @()
+      try {
+        $docT = Get-Root $winEl
+        foreach ($t in $docT.FindAll($TS::Descendants, (New-Object System.Windows.Automation.PropertyCondition($AE::ControlTypeProperty, $CT::Text)))) {
+          $tn = $t.Current.Name
+          if ($tn -and $tn.Length -lt 120) {
+            foreach ($fp in $pathsT) {
+              $bn = [System.IO.Path]::GetFileName($fp)
+              if ($tn.Contains($bn)) { if ($names -notcontains $tn) { $names += $tn } }
+            }
+          }
+        }
+      } catch {}
+      $res['found'] = $names
+      $res['prompt_len'] = ((CleanText (Get-PromptValue $editT))).Length
+      return $res
     }
     default {
       return @{ ok = $false; err = 'unknown_cmd' }

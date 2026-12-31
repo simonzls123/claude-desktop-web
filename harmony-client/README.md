@@ -2,7 +2,7 @@
 
 配合 `claude-desktop-web` 桥使用的**原生 App**（ArkUI，不是 WebView 嵌网页）。
 通过桥的 HTTP 接口实现：会话树（分组/工作区/子会话折叠）、搜索、聊天（Markdown 渲染、图片/附件显示）、
-发送/停止、发图（相册选图）、按工作区新建会话、审批按钮、连接设置（服务器地址 + 令牌，本地保存）。
+发送/停止、发图（相册选图）、发任意文件附件（📎 文件选择器，最多 6 个、单个 ≤ 20MB、总计约 ≤ 30MB，经桌面端「Add files or photos」挂成附件）、按工作区新建会话、审批按钮、连接设置（服务器地址 + 令牌，本地保存）。
 
 ## 目录结构
 
@@ -22,7 +22,7 @@ harmony-client/
             ├── entryability/EntryAbility.ets
             ├── pages/Index.ets           入口页：设置 / 会话列表 / 聊天 三态切换 + 新建会话弹窗
             ├── components/SessionList.ets 会话树（折叠、搜索、＋新建）
-            ├── components/ChatView.ets    聊天页（SSE 推送+轮询兜底、List 渲染、首屏 60 条+加载更早、Markdown、图片、发图、停止、审批条）
+            ├── components/ChatView.ets    聊天页（SSE 推送+轮询兜底、List 渲染、首屏 60 条+加载更早、Markdown、思考过程折叠块、图片、发图/发附件📎、停止、审批条）
             ├── components/ThinkBlock.ets  合并「思考过程」折叠块（尾部预览、展开跟随底部、长按复制）
             ├── model/Models.ets / Api.ets 数据类型与 HTTP 封装（对接 /api/*）
             ├── model/Push.ets             SSE 客户端（http.requestInStream 流式解析）

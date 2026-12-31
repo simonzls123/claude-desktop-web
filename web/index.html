@@ -159,6 +159,10 @@
   .pendingimgs .pimg { position: relative; flex: none; }
   .pendingimgs img { height: 56px; width: 56px; object-fit: cover; border-radius: 8px; display: block; border: 1px solid var(--border); }
   .pendingimgs .pdel { position: absolute; top: -6px; right: -6px; width: 20px; height: 20px; border-radius: 50%; background: #333; color: #fff; font-size: 11px; line-height: 20px; text-align: center; }
+  .pendingfiles { flex: none; display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px 0; background: var(--panel); }
+  .pendingfiles .pfile { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; background: var(--tool-bg); padding: 5px 8px 5px 10px; border-radius: 12px; max-width: 72vw; }
+  .pendingfiles .pfile span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pendingfiles .pdel2 { color: var(--muted); font-size: 12px; padding: 0 2px; }
   .ghdr .gnew { flex: none; width: 30px; height: 26px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; font-size: 16px; color: var(--muted); font-weight: 400; }
   .ghdr .gnew:active { background: var(--tool-bg); }
   .sendbtn {
@@ -215,10 +219,13 @@
     </div>
     <div class="msgs" id="msgs"></div>
     <div class="actions" id="actionsBar" hidden></div>
+    <div class="pendingfiles" id="pendingFiles" hidden></div>
     <div class="pendingimgs" id="pendingImgs" hidden></div>
     <div class="composer">
       <button class="iconbtn attachbtn" id="attachBtn" title="发图片">📷</button>
       <input type="file" id="fileInput" accept="image/*" multiple hidden>
+      <button class="iconbtn attachbtn" id="docBtn" title="发附件">📎</button>
+      <input type="file" id="docInput" multiple hidden>
       <textarea id="input" rows="1" placeholder="给桌面端的这个会话发消息…"></textarea>
       <button class="sendbtn" id="sendBtn">发送</button>
     </div>
@@ -238,7 +245,7 @@
     msgs: [], base: 0, total: 0, status: 'offline', title: '', pollTimer: null, lastPollMs: 0,
     pollLoop: null,
     listTimer: null, sending: false, pending: null, loadingChat: false, showArchived: false,
-    pendingImages: [], actions: [], actionsTimer: null, userCountAtSend: 0,
+    pendingImages: [], pendingFiles: [], actions: [], actionsTimer: null, userCountAtSend: 0,
     expandedThink: new Set(), thinkScroll: new Map(), loadingEarlier: false,
     push: { es: null, state: 'off', timer: null, retries: 0, gen: 0 },
     lastSessionsLoad: 0,
@@ -450,6 +457,44 @@
     });
   }
   $('attachBtn').onclick = () => $('fileInput').click();
+  function fmtSize(n) {
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + 'MB';
+    if (n >= 1024) return Math.round(n / 1024) + 'KB';
+    return n + 'B';
+  }
+  function renderPendingFiles() {
+    const box = $('pendingFiles');
+    box.innerHTML = '';
+    if (!app.pendingFiles.length) { box.hidden = true; return; }
+    box.hidden = false;
+    app.pendingFiles.forEach((f, idx) => {
+      const d = document.createElement('div'); d.className = 'pfile';
+      const nm = document.createElement('span'); nm.textContent = '📄 ' + f.name + ' (' + fmtSize(f.size) + ')';
+      const x = document.createElement('button'); x.className = 'pdel2'; x.textContent = '✕';
+      x.onclick = () => { app.pendingFiles.splice(idx, 1); renderPendingFiles(); };
+      d.appendChild(nm); d.appendChild(x); box.appendChild(d);
+    });
+  }
+  $('docBtn').onclick = () => $('docInput').click();
+  $('docInput').onchange = (e) => {
+    const files = [...(e.target.files || [])];
+    e.target.value = '';
+    let totalB64 = app.pendingFiles.reduce((n, f) => n + Math.ceil(f.dataUrl.length * 0.75), 0);
+    for (const f of files) {
+      if (app.pendingFiles.length >= 6) { toast('一次最多 6 个附件', true); break; }
+      if (f.size > 20 * 1024 * 1024) { toast('文件过大（单个上限 20MB）', true); continue; }
+      const b64len = Math.ceil(f.size / 3) * 4;
+      if (totalB64 + b64len > 40 * 1024 * 1024) { toast('附件总大小过大（上限约 30MB）', true); continue; }
+      const reader = new FileReader();
+      reader.onerror = () => toast('读取文件失败', true);
+      reader.onload = () => {
+        app.pendingFiles.push({ name: f.name || 'file', size: f.size, dataUrl: String(reader.result || '') });
+        totalB64 += b64len;
+        renderPendingFiles();
+      };
+      reader.readAsDataURL(f);
+    }
+  };
   $('fileInput').onchange = async (e) => {
     const files = [...(e.target.files || [])].slice(0, 4);
     e.target.value = '';
@@ -1186,9 +1231,10 @@
     const input = $('input');
     const text = input.value.trim();
     const imgs = app.pendingImages.slice();
-    if ((!text && !imgs.length) || app.sending || !app.sid) return;
+    const files = app.pendingFiles.slice();
+    if ((!text && !imgs.length && !files.length) || app.sending || !app.sid) return;
     app.sending = true; $('sendBtn').disabled = true; $('sendBtn').textContent = '发送中…';
-    app.pending = text || '［图片］';
+    app.pending = text || (imgs.length ? '［图片］' : '［附件 ' + files.length + ' 个］');
     app.userCountAtSend = app.msgs.filter(m => m.role === 'user').length;
     renderMsgs();
     scrollToBottom(true);
@@ -1201,6 +1247,9 @@
           return { media_type: mime, data_b64: parts[1] || '' };
         });
       }
+      if (files.length) {
+        payload.files = files.map(f => ({ name: f.name, data_b64: (f.dataUrl.split(',')[1] || '') }));
+      }
       const res = await api('/api/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1209,7 +1258,11 @@
       if (!res.ok) throw new Error(res.error || '发送失败');
       input.value = ''; autoGrow();
       app.pendingImages = []; renderPendingImgs();
-      toast(imgs.length ? '已发送（含图片）' : '已发送到桌面端');
+      app.pendingFiles = []; renderPendingFiles();
+      let extra = [];
+      if (imgs.length) extra.push('图片 ' + imgs.length + ' 张');
+      if (files.length) extra.push('附件 ' + files.length + ' 个');
+      toast(extra.length ? '已发送（含' + extra.join('、') + '）' : '已发送到桌面端');
     } catch (e) {
       app.pending = null;
       toast('发送失败: ' + e.message, true);

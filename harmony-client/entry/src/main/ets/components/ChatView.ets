@@ -1,12 +1,13 @@
 import { util } from '@kit.ArkTS';
 import { common, Want } from '@kit.AbilityKit';
-import { fileIo as fs } from '@kit.CoreFileKit';
+import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { promptAction } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { Api } from '../model/Api';
 import { SseClient } from '../model/Push';
 import {
+  AttachFile,
   FileRef,
   ImgRef,
   Msg,
@@ -46,6 +47,7 @@ export struct ChatView {
   @State inputText: string = '';
   @State pendingText: string = '';
   @State pendingImgs: string[] = [];
+  @State pendingFiles: AttachFile[] = [];
   @State sending: boolean = false;
   @State loading: boolean = true;
   @State loadingEarlier: boolean = false;
@@ -345,21 +347,33 @@ export struct ChatView {
   async doSend(): Promise<void> {
     const text: string = this.inputText.trim();
     const imgs: string[] = this.pendingImgs.slice();
-    if (this.sending || (text.length === 0 && imgs.length === 0)) {
+    const files: AttachFile[] = this.pendingFiles.slice();
+    if (this.sending || (text.length === 0 && imgs.length === 0 && files.length === 0)) {
       return;
     }
     this.sending = true;
-    this.pendingText = text.length > 0 ? text : '［图片］';
+    this.pendingText = text.length > 0 ? text : (imgs.length > 0 ? '［图片］' : '［附件 ' + files.length.toString() + ' 个］');
     this.userCountAtSend = this.countUser();
     this.scrollBottom(true);
     try {
-      const res: SendResp = await Api.send(this.sid, text, imgs);
+      const res: SendResp = await Api.send(this.sid, text, imgs, files);
       if (!res.ok) {
         throw new Error(res.error ?? '发送失败');
       }
       this.inputText = '';
       this.pendingImgs = [];
-      promptAction.showToast({ message: imgs.length > 0 ? '已发送（含图片）' : '已发送到桌面端' });
+      this.pendingFiles = [];
+      let extra: string = '';
+      if (imgs.length > 0) {
+        extra += '图片 ' + imgs.length.toString() + ' 张';
+      }
+      if (files.length > 0) {
+        if (extra.length > 0) {
+          extra += '、';
+        }
+        extra += '附件 ' + files.length.toString() + ' 个';
+      }
+      promptAction.showToast({ message: extra.length > 0 ? '已发送（含' + extra + '）' : '已发送到桌面端' });
       setTimeout(() => {
         this.poll();
       }, 350);
@@ -443,6 +457,84 @@ export struct ChatView {
       }
     } catch (e) {
       promptAction.showToast({ message: '选择图片失败' });
+    }
+  }
+
+  private fileBaseName(uri: string): string {
+    let s: string = uri;
+    const q: number = s.indexOf('?');
+    if (q >= 0) {
+      s = s.substring(0, q);
+    }
+    const slash: number = s.lastIndexOf('/');
+    if (slash >= 0) {
+      s = s.substring(slash + 1);
+    }
+    try {
+      s = decodeURIComponent(s);
+    } catch (e) {
+      // 解码失败时保留原字符串
+    }
+    return s.length > 0 ? s : 'file';
+  }
+
+  private fmtSize(n: number): string {
+    if (n >= 1048576) {
+      return (n / 1048576).toFixed(1) + 'MB';
+    }
+    if (n >= 1024) {
+      return Math.round(n / 1024).toString() + 'KB';
+    }
+    return n.toString() + 'B';
+  }
+
+  async pickFiles(): Promise<void> {
+    try {
+      const remain: number = 6 - this.pendingFiles.length;
+      if (remain <= 0) {
+        promptAction.showToast({ message: '一次最多 6 个附件' });
+        return;
+      }
+      const opt = new picker.DocumentSelectOptions();
+      opt.maxSelectNumber = remain;
+      const ctx = getContext(this) as common.Context;
+      const pickerD = new picker.DocumentViewPicker(ctx);
+      const uris: string[] = await pickerD.select(opt);
+      const added: AttachFile[] = [];
+      let totalB64: number = 0;
+      for (const f of this.pendingFiles) {
+        totalB64 += f.data_b64.length;
+      }
+      for (const uri of uris) {
+        try {
+          const file = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+          const stat = fs.statSync(file.fd);
+          if (stat.size > 20 * 1024 * 1024) {
+            promptAction.showToast({ message: '文件过大（单个上限 20MB）' });
+            fs.closeSync(file);
+            continue;
+          }
+          if (totalB64 + Math.ceil(stat.size / 3) * 4 > 40 * 1024 * 1024) {
+            promptAction.showToast({ message: '附件总大小过大（上限约 30MB）' });
+            fs.closeSync(file);
+            continue;
+          }
+          const buf = new ArrayBuffer(stat.size);
+          fs.readSync(file.fd, buf);
+          fs.closeSync(file);
+          const helper = new util.Base64Helper();
+          const b64: string = helper.encodeToStringSync(new Uint8Array(buf));
+          totalB64 += b64.length;
+          added.push({ name: this.fileBaseName(uri), size: stat.size, data_b64: b64 });
+        } catch (e) {
+          promptAction.showToast({ message: '读取文件失败' });
+        }
+      }
+      if (added.length > 0) {
+        this.pendingFiles = this.pendingFiles.concat(added);
+      }
+    } catch (e) {
+      // 用户取消选择等
     }
   }
 
@@ -838,6 +930,37 @@ export struct ChatView {
         .backgroundColor(C_PANEL)
       }
 
+      if (this.pendingFiles.length > 0) {
+        Flex({ wrap: FlexWrap.Wrap }) {
+          ForEach(this.pendingFiles, (f: AttachFile, idx: number) => {
+            Row() {
+              Text('📄 ' + f.name + ' (' + this.fmtSize(f.size) + ')')
+                .fontSize(12)
+                .fontColor(C_TEXT)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .constraintSize({ maxWidth: 220 })
+              Text('✕')
+                .fontSize(12)
+                .fontColor(C_MUTED)
+                .margin({ left: 6 })
+            }
+            .padding({ left: 10, right: 8, top: 5, bottom: 5 })
+            .backgroundColor(C_TAG_BG)
+            .borderRadius(14)
+            .margin({ right: 6, bottom: 6 })
+            .onClick(() => {
+              const copy: AttachFile[] = this.pendingFiles.slice();
+              copy.splice(idx, 1);
+              this.pendingFiles = copy;
+            })
+          }, (f: AttachFile, idx: number) => idx.toString() + '|' + f.name + '|' + f.size.toString())
+        }
+        .width('100%')
+        .padding({ left: 12, right: 6, top: 6 })
+        .backgroundColor(C_PANEL)
+      }
+
       if (this.pendingImgs.length > 0) {
         Row() {
           ForEach(this.pendingImgs, (b: string, idx: number) => {
@@ -868,6 +991,15 @@ export struct ChatView {
           .fontColor(C_TEXT)
           .onClick(() => {
             this.pickImages();
+          })
+        Button('📎')
+          .fontSize(18)
+          .width(40)
+          .height(40)
+          .backgroundColor(Color.Transparent)
+          .fontColor(C_TEXT)
+          .onClick(() => {
+            this.pickFiles();
           })
         TextInput({ text: this.inputText, placeholder: '给桌面端的这个会话发消息…' })
           .placeholderColor(C_MUTED)
