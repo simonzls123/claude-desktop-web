@@ -93,6 +93,14 @@ export class Api {
     );
   }
 
+  static getTranscriptBefore(sid: string, before: number, limit: number): Promise<TranscriptResp> {
+    return Api.request<TranscriptResp>(
+      '/api/transcript?session=' + encodeURIComponent(sid) + '&before=' + before.toString() +
+        '&limit=' + limit.toString(),
+      http.RequestMethod.GET
+    );
+  }
+
   static send(sid: string, text: string, images: string[]): Promise<SendResp> {
     const imgs: SendImage[] = [];
     for (const b of images) {
@@ -136,5 +144,15 @@ export class Api {
     return Api.base + '/api/embed?session=' + encodeURIComponent(sid) +
       '&ref=' + encodeURIComponent(ref) + '&t=' + encodeURIComponent(Api.token) +
       '&k=' + encodeURIComponent(Api.key);
+  }
+
+  // SSE 推送地址：streaming 请求无法带自定义头，凭据走查询参数 t/k（桥同样支持 X-Token/X-Key）
+  static pushUrl(sid: string): string {
+    let path: string = '/api/events?t=' + encodeURIComponent(Api.token) +
+      '&k=' + encodeURIComponent(Api.key);
+    if (sid.length > 0) {
+      path += '&session=' + encodeURIComponent(sid) + '&sessions=0';
+    }
+    return Api.base + path;
   }
 }

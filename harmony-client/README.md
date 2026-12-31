@@ -22,8 +22,10 @@ harmony-client/
             ├── entryability/EntryAbility.ets
             ├── pages/Index.ets           入口页：设置 / 会话列表 / 聊天 三态切换 + 新建会话弹窗
             ├── components/SessionList.ets 会话树（折叠、搜索、＋新建）
-            ├── components/ChatView.ets    聊天页（轮询、Markdown、图片、发图、停止、审批条）
+            ├── components/ChatView.ets    聊天页（SSE 推送+轮询兜底、List 渲染、首屏 60 条+加载更早、Markdown、图片、发图、停止、审批条）
+            ├── components/ThinkBlock.ets  合并「思考过程」折叠块（尾部预览、展开跟随底部、长按复制）
             ├── model/Models.ets / Api.ets 数据类型与 HTTP 封装（对接 /api/*）
+            ├── model/Push.ets             SSE 客户端（http.requestInStream 流式解析）
             └── util/Theme.ets / Fmt.ets / Md.ets  主题色、时间与统计、Markdown 解析
 ```
 
@@ -56,6 +58,9 @@ harmony-client/
 ## 说明
 
 - 发送/停止/新建/审批/发图走的都是桥的接口，桌面端锁屏时纯文字发送会自动走 UIA 兜底（发图仍需电脑解锁）。
-- App 目前前台轮询（900ms），未接华为 Push（后台推送需服务端 + Push Kit，可后续再加）。
+- **同步模式**：前台使用 SSE 推送（`GET /api/events`，`model/Push.ets` 用 `http.requestInStream` 流式解析）：聊天页订阅该会话 transcript 增量，列表页订阅会话/状态变化；推送断开或不可用时自动回退到原有轮询（聊天 900ms、列表 5s），推送在线时仅保留 20s/30s 低频安全轮询；审批按钮仍为 2.2s 轮询。断线重连后通过 `/api/transcript?after=` 与 `/api/sessions` 补齐。后台推送仍需华为 Push（未接）。
+- **thinking 过程块**：服务端把同一 assistant 回合的多个 thinking 合并为一条（超长截断保留首尾，≤ 约 3k 字）。App 的 `ThinkBlock` 默认折叠为单行：「▸ 思考过程 + 最新思考内容末尾预览（按宽度自适应一屏）」，随推送实时刷新；点击展开全文（内部滚动、默认跟随到底部看最新；上滑阅读历史时不强制拉回，回到底部恢复跟随；长按可选/复制文本），再点标题收起；列表 key 稳定（按消息时间戳）不因文本增长重建、展开状态与滚动位置保持。
+- **会话列表**：筛选标签顺序为「进行中」第一、「默认」第二，每次打开 App / 从聊天或设置返回列表都默认选中「进行中」。
+- **大会话**：聊天首屏只取最近 60 条，顶部提供「加载更早消息」（`before=` 每次再取 60 条，保持当前可见位置）；列表用 `List` 渲染并初始定位到底部。
 - **编译状态**：已在本机用 DevEco Studio 26.0.1.470（内置 HarmonyOS 26.0.1 / API 26 SDK）命令行编译通过，产物 `entry/build/default/outputs/default/entry-default-unsigned.hap`。复现：`build.bat`（或 `hvigorw.bat --mode module -p product=default assembleHap --no-daemon`，需设 `DEVECO_SDK_HOME=D:\DevEcoStudio\sdk`、`JAVA_HOME=D:\DevEcoStudio\jbr`）。
 - 装机：`.hap` 必须签名后经 hdc（USB 或同网"无线调试"）安装——在 DevEco 里登录华为账号 → 勾选 Automatically generate signature（自动签名）→ Run；或自动签名生成配置后命令行 `hdc install` 已签名的 hap。直接发 `.hap` 文件给手机无法安装。

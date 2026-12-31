@@ -94,6 +94,26 @@
   .row.assistant .bubble { background: var(--bubble-a); border-bottom-left-radius: 5px; }
   .row.pending .bubble { opacity: .6; }
   .bubble.md { white-space: normal; }
+  .row.thinking { justify-content: flex-start; }
+  .think {
+    max-width: 92%; border: 1px dashed var(--border); border-radius: 12px;
+    padding: 6px 10px; color: var(--muted); background: transparent;
+  }
+  .think-head { display: flex; align-items: center; gap: 5px; cursor: pointer; user-select: none;
+    font-size: 12.5px; color: var(--muted); list-style: none; }
+  .think-head::-webkit-details-marker { display: none; }
+  .think-head .tcaret { width: 12px; flex: none; text-align: center; font-size: 10px; }
+  .think-head .tcaret::before { content: '▸'; }
+  .think[open] .think-head .tcaret::before { content: '▾'; }
+  .think-head .tlabel { flex: none; font-weight: 500; }
+  .think-head .tprev { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    opacity: .8; font-size: 12px; }
+  .think-body { white-space: pre-wrap; word-break: break-word; margin-top: 6px;
+    font-size: 12.5px; line-height: 1.5; color: var(--muted); max-height: 50vh; overflow-y: auto;
+    user-select: text; -webkit-user-select: text; }
+  .morebtn { display: block; margin: 2px auto 10px; padding: 5px 14px; border-radius: 999px;
+    border: 1px solid var(--border); color: var(--muted); font-size: 12.5px; background: transparent; }
+  .morebtn:disabled { opacity: .5; }
   .bubble.md > :first-child { margin-top: 0; }
   .bubble.md > :last-child { margin-bottom: 0; }
   .bubble.md p { margin: 0 0 7px; }
@@ -216,8 +236,12 @@
     closedGroups: new Set(JSON.parse(localStorage.getItem('cdw_closed_groups') || '[]')),
     search: '',
     msgs: [], base: 0, total: 0, status: 'offline', title: '', pollTimer: null, lastPollMs: 0,
+    pollLoop: null,
     listTimer: null, sending: false, pending: null, loadingChat: false, showArchived: false,
     pendingImages: [], actions: [], actionsTimer: null, userCountAtSend: 0,
+    expandedThink: new Set(), thinkScroll: new Map(), loadingEarlier: false,
+    push: { es: null, state: 'off', timer: null, retries: 0, gen: 0 },
+    lastSessionsLoad: 0,
     notify: localStorage.getItem('cdw_notify') === '1' };
 
   // ---------- token bootstrap ----------
@@ -281,6 +305,82 @@
     if (app.pollTimer) { clearTimeout(app.pollTimer); app.pollTimer = null; }
     if (app.listTimer) { clearInterval(app.listTimer); app.listTimer = null; }
     if (app.actionsTimer) { clearInterval(app.actionsTimer); app.actionsTimer = null; }
+    app.pollLoop = null;
+    closePush();
+  }
+
+  // ---------- push (SSE, with automatic fallback to the polling loops) ----------
+  function closePush() {
+    app.push.gen++;
+    app.push.state = 'off';
+    if (app.push.timer) { clearTimeout(app.push.timer); app.push.timer = null; }
+    if (app.push.es) { try { app.push.es.close(); } catch (e) {} app.push.es = null; }
+  }
+
+  function kickPoll(delay) {
+    if (!app.sid || !app.pollLoop) return;
+    if (app.pollTimer) clearTimeout(app.pollTimer);
+    app.pollTimer = setTimeout(app.pollLoop, delay || 0);
+  }
+
+  function connectPush(sid) {
+    closePush();
+    if (!('EventSource' in window) || !app.token || !app.key) return;
+    const gen = app.push.gen;
+    const qs = new URLSearchParams();
+    if (sid) { qs.set('session', sid); qs.set('sessions', '0'); }
+    qs.set('t', app.token); qs.set('k', app.key);
+    let es;
+    try { es = new EventSource('/api/events?' + qs.toString()); } catch (e) { return; }
+    app.push.es = es;
+    app.push.state = 'connecting';
+    const parse = (ev) => { try { return JSON.parse(ev.data); } catch (e) { return null; } };
+    es.addEventListener('hello', (ev) => {
+      if (app.push.gen !== gen) return;
+      const d = parse(ev);
+      app.push.state = 'on';
+      app.push.retries = 0;
+      if (sid) {
+        // 已连上：立即用 after= 增量接口补齐断线期间的消息
+        kickPoll(0);
+      } else if (Date.now() - app.lastSessionsLoad > 2000) {
+        loadSessions();
+      }
+    });
+    es.addEventListener('sessions', (ev) => {
+      if (app.push.gen !== gen) return;
+      const d = parse(ev); if (!d || !d.layout) return;
+      app.layout = d.layout || []; app.archived = d.archived || [];
+      app.lastSessionsLoad = Date.now();
+      if (app.view === 'list') renderList();
+    });
+    es.addEventListener('transcript', (ev) => {
+      if (app.push.gen !== gen) return;
+      const d = parse(ev); if (!d || d.session !== app.sid) return;
+      applyTranscriptEvent(d);
+    });
+    es.addEventListener('resync', () => {
+      if (app.push.gen !== gen) return;
+      if (sid) kickPoll(0); else loadSessions();
+    });
+    es.onerror = () => {
+      if (app.push.gen !== gen) return;
+      app.push.state = 'off';
+      if (sid) kickPoll(120);  // 推送断开：立刻切回 900ms 轮询兜底
+      if (es.readyState === 2) {
+        // CLOSED：连接被拒绝（401/429/网络错误）不会自动重连，退避重试
+        try { es.close(); } catch (e) {}
+        if (app.push.es === es) app.push.es = null;
+        const delay = Math.min(30000, 2000 * Math.pow(2, Math.min(4, app.push.retries)));
+        app.push.retries++;
+        app.push.timer = setTimeout(() => {
+          app.push.timer = null;
+          if (app.push.gen !== gen) return;
+          if (app.view === 'chat' && app.sid === sid) connectPush(sid);
+          else if (app.view === 'list' && !app.sid) connectPush('');
+        }, delay);
+      }
+    };
   }
 
   // ---------- notifications / PWA ----------
@@ -398,6 +498,7 @@
       const data = await api('/api/sessions');
       app.layout = data.layout || [];
       app.archived = data.archived || [];
+      app.lastSessionsLoad = Date.now();
       renderList();
     } catch (e) {
       if (e.message !== 'unauthorized') toast('加载会话失败: ' + e.message, true);
@@ -577,7 +678,12 @@
     $('gate').hidden = true; $('chatView').hidden = true; $('listView').hidden = false;
     $('listView').style.display = 'contents';
     await loadSessions();
-    app.listTimer = setInterval(() => { if (document.visibilityState === 'visible') loadSessions(); }, 5000);
+    connectPush('');
+    app.listTimer = setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (app.push.state !== 'on') { loadSessions(); return; }
+      if (Date.now() - app.lastSessionsLoad > 30000) loadSessions();
+    }, 5000);
   }
   $('refreshBtn').onclick = loadSessions;
   $('showArchived').onchange = (e) => { app.showArchived = e.target.checked; renderList(); };
@@ -745,9 +851,96 @@
     return wrap;
   }
 
+  function thinkPreview(text) {
+    // 折叠时显示最新思考内容：从末尾按显示宽度取约一行（半角=1、全角=2），保证单行里能看到最新内容
+    const s = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!s) return '（无内容）';
+    let units = 0, start = s.length;
+    while (start > 0) {
+      const c = s.charCodeAt(start - 1);
+      const w = c > 0x2e7f ? 2 : 1;
+      if (units + w > 44) break;
+      units += w; start--;
+    }
+    if (start > 0 && start < s.length) {
+      const c2 = s.charCodeAt(start);
+      if (c2 >= 0xDC00 && c2 <= 0xDFFF) start++;
+    }
+    return start > 0 ? '…' + s.slice(start) : s;
+  }
+
+  function thinkingEl(m) {
+    const row = document.createElement('div');
+    row.className = 'row thinking';
+    const text = m.text || '';
+    // 稳定 key（首条 thinking 的时间戳）：内容增长/推送刷新时保持展开状态与滚动位置
+    const key = 'th|' + (m.ts || '');
+    let st = app.thinkScroll.get(key);
+    if (!st) { st = { follow: true, top: 0 }; app.thinkScroll.set(key, st); }
+    const d = document.createElement('details');
+    d.className = 'think';
+    const s = document.createElement('summary');
+    s.className = 'think-head';
+    const caret = document.createElement('span'); caret.className = 'tcaret';
+    const label = document.createElement('span'); label.className = 'tlabel'; label.textContent = '思考过程';
+    const prev = document.createElement('span'); prev.className = 'tprev';
+    prev.textContent = thinkPreview(text) || '（无内容）';
+    s.appendChild(caret); s.appendChild(label); s.appendChild(prev);
+    const body = document.createElement('div');
+    body.className = 'think-body';
+    body.textContent = text;
+    d.appendChild(s); d.appendChild(body);
+    d.open = app.expandedThink.has(key);
+    const applyScroll = () => {
+      if (!d.open) return;
+      if (st.follow) body.scrollTop = body.scrollHeight;
+      else body.scrollTop = st.top;
+    };
+    body.addEventListener('scroll', () => {
+      const near = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
+      st.follow = near;
+      if (!near) st.top = body.scrollTop;
+    });
+    d.addEventListener('toggle', () => {
+      if (d.open) {
+        app.expandedThink.add(key);
+        st.follow = true;  // 展开时默认跟随到底部看最新
+        applyScroll();
+      } else {
+        app.expandedThink.delete(key);
+      }
+    });
+    if (d.open) requestAnimationFrame(applyScroll);
+    row.appendChild(d);
+    return row;
+  }
+
+  async function loadEarlier() {
+    if (!app.sid || app.loadingEarlier || app.base <= 0) return;
+    app.loadingEarlier = true;
+    try {
+      const data = await api('/api/transcript?session=' + encodeURIComponent(app.sid) + '&before=' + app.base + '&limit=60');
+      if (data.messages && data.messages.length && app.sid) {
+        const m = $('msgs');
+        const keep = m.scrollHeight - m.scrollTop;
+        app.msgs = data.messages.concat(app.msgs);
+        app.base = data.start || 0;
+        renderMsgs();
+        m.scrollTop = Math.max(0, m.scrollHeight - keep);
+      }
+    } catch (e) {
+      if (e.message !== 'unauthorized') toast('加载更早消息失败: ' + e.message, true);
+    } finally {
+      app.loadingEarlier = false;
+    }
+  }
+
   function bubbleEl(m) {
     const row = document.createElement('div');
     row.className = 'row ' + m.role;
+    if (m.kind === 'thinking') {
+      return thinkingEl(m);
+    }
     if (m.kind === 'files') {
       row.appendChild(filesEl(m));
       return row;
@@ -781,7 +974,17 @@
 
   function renderMsgs() {
     const box = $('msgs');
+    const prevTop = box.scrollTop;
+    const wasNearBottom = box.scrollHeight - prevTop - box.clientHeight < 140;
     box.innerHTML = '';
+    if (app.base > 0) {
+      const more = document.createElement('button');
+      more.className = 'morebtn';
+      more.textContent = app.loadingEarlier ? '加载中…' : '加载更早消息';
+      more.disabled = app.loadingEarlier;
+      more.onclick = loadEarlier;
+      box.appendChild(more);
+    }
     for (const m of app.msgs) box.appendChild(bubbleEl(m));
     if (app.pending) {
       const row = document.createElement('div');
@@ -795,7 +998,8 @@
       st.textContent = '● Claude 正在处理…';
       box.appendChild(st);
     }
-    scrollToBottom(false);
+    if (wasNearBottom) scrollToBottom(true);
+    else box.scrollTop = prevTop;
   }
 
   function setStatus(s) {
@@ -851,6 +1055,62 @@
     }
   }
 
+  // 合并服务器给出的消息切片 [start, start+len)：服务端 items 只追加、末尾项可能原地更新、极少情况整体重置。
+  // 返回 'ok' 或 'reload'（本地与服务端脱节，需要按 after=0 全量重载）。
+  function mergeTranscript(start, incoming, total, reset) {
+    const list = incoming || [];
+    start = start || 0; total = total || 0;
+    if (reset || (app.msgs.length === 0 && app.base === 0) || start < app.base) {
+      app.base = start; app.msgs = list.slice(); app.total = total;
+      return 'ok';
+    }
+    const localEnd = app.base + app.msgs.length;
+    if (total < localEnd && start + list.length < localEnd) return 'reload';
+    if (start > localEnd) return 'reload';
+    const end = start + list.length;
+    if (end < localEnd) return 'ok';  // 已过期的旧切片
+    if (start === localEnd) {
+      for (const m of list) app.msgs.push(m);
+    } else {
+      app.msgs.length = start - app.base;
+      for (const m of list) app.msgs.push(m);
+    }
+    app.total = total;
+    return 'ok';
+  }
+
+  function afterTranscriptUpdate(incoming, status, title, session) {
+    const uc = app.msgs.filter(m => m.role === 'user').length;
+    if (app.pending && uc > app.userCountAtSend) app.pending = null;
+    const wasWorking = app.status === 'working';
+    if (status) setStatus(status);
+    const newTitle = title || (session && session.title) || '';
+    if (newTitle) {
+      app.title = newTitle;
+      $('chatTitle').textContent = newTitle;
+      document.title = newTitle + ' · Claude 桌面';
+    }
+    const newAsst = (incoming || []).filter(m => m.role === 'assistant' && m.kind === 'text' && (m.text || '').trim());
+    if (newAsst.length) {
+      notifyUser(app.title, newAsst[newAsst.length - 1].text);
+    } else if (wasWorking && app.status !== 'working') {
+      notifyUser(app.title, 'Claude 已完成本轮处理');
+    }
+    renderMsgs();
+  }
+
+  async function reloadTranscript() {
+    if (!app.sid) return;
+    try {
+      const data = await api('/api/transcript?session=' + encodeURIComponent(app.sid) + '&after=0');
+      if (location.hash.indexOf(app.sid) === -1) return;
+      mergeTranscript(data.start || 0, data.messages || [], data.total || 0, true);
+      afterTranscriptUpdate(data.messages || [], data.status || 'offline', null, data.session);
+    } catch (e) {
+      if (e.message !== 'unauthorized') console.warn('reload failed', e);
+    }
+  }
+
   async function pollTranscript() {
     if (!app.sid || app.loadingChat) return;
     try {
@@ -858,36 +1118,24 @@
       const data = await api(`/api/transcript?session=${encodeURIComponent(app.sid)}&after=${after}`);
       if (location.hash.indexOf(app.sid) === -1) return;
       const msgs = data.messages || [];
-      const start = data.start || 0;
-      const total = data.total || 0;
-      if (!app.msgs.length && !app.base) {
-        app.base = start; app.msgs = msgs;
-      } else if (start < app.base || start > app.base + app.msgs.length) {
-        app.base = start; app.msgs = msgs;
-      } else {
-        app.msgs.length = start - app.base;
-        for (const m of msgs) app.msgs.push(m);
-      }
-      const uc = app.msgs.filter(m => m.role === 'user').length;
-      if (app.pending && uc > app.userCountAtSend) app.pending = null;
-      const wasWorking = app.status === 'working';
-      setStatus(data.status || 'offline');
-      if (data.session) {
-        app.title = data.session.title;
-        $('chatTitle').textContent = data.session.title;
-        document.title = data.session.title + ' · Claude 桌面';
-      }
-      const newAsst = msgs.filter(m => m.role === 'assistant' && m.kind === 'text' && (m.text || '').trim());
-      if (newAsst.length) {
-        notifyUser(app.title, newAsst[newAsst.length - 1].text);
-      } else if (wasWorking && app.status !== 'working') {
-        notifyUser(app.title, 'Claude 已完成本轮处理');
-      }
-      renderMsgs();
+      const res = mergeTranscript(data.start || 0, msgs, data.total || 0, false);
+      if (res === 'reload') { await reloadTranscript(); return; }
+      afterTranscriptUpdate(msgs, data.status || 'offline', null, data.session);
     } catch (e) {
       app.lastPollMs = 4000;
       if (e.message !== 'unauthorized') console.warn('poll failed', e);
     }
+  }
+
+  function applyTranscriptEvent(d) {
+    if (!app.sid || app.loadingChat) return;
+    const msgs = d.messages || [];
+    const res = mergeTranscript(d.start || 0, msgs, d.total || 0, !!d.reset);
+    if (res === 'reload') {
+      if (d.reset) { reloadTranscript(); } else { kickPoll(0); }
+      return;
+    }
+    afterTranscriptUpdate(msgs, d.gone ? 'offline' : (d.status || ''), d.title || null, null);
   }
 
   async function openChat(sid) {
@@ -903,23 +1151,27 @@
     try {
       const data = await api('/api/transcript?session=' + encodeURIComponent(sid) + '&after=0');
       app.loadingChat = false;
-      app.base = data.start || 0; app.msgs = data.messages || [];
       if (data.session) { app.title = data.session.title; $('chatTitle').textContent = data.session.title; document.title = data.session.title + ' · Claude 桌面'; }
       setStatus(data.status || 'offline');
       app.actions = []; renderActions();
+      mergeTranscript(data.start || 0, data.messages || [], data.total || 0, true);
       renderMsgs();
       scrollToBottom(true);
       app.lastPollMs = 0;
       const pollLoop = async () => {
-        if (!app.sid) return;
+        if (!app.sid || app.view !== 'chat') return;
         if (document.visibilityState === 'visible') {
           const t0 = Date.now();
           await pollTranscript();
           app.lastPollMs = Date.now() - t0;
         }
         if (!app.sid || !app.pollTimer) return;
-        app.pollTimer = setTimeout(pollLoop, app.lastPollMs > 1500 ? 3500 : 900);
+        // 推送在线时只做低频安全兜底；推送不可用/断开时自动回到 900ms 轮询
+        const delay = app.push.state === 'on' ? 15000 : (app.lastPollMs > 1500 ? 3500 : 900);
+        app.pollTimer = setTimeout(pollLoop, delay);
       };
+      app.pollLoop = pollLoop;
+      connectPush(sid);
       app.pollTimer = setTimeout(pollLoop, 900);
       app.actionsTimer = setInterval(() => { if (document.visibilityState === 'visible') pollActions(); }, 2200);
       pollActions();

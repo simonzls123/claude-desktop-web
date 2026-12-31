@@ -1,7 +1,17 @@
 import { preferences } from '@kit.ArkData';
 import { promptAction } from '@kit.ArkUI';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { Api } from '../model/Api';
-import { DoneInfo, LayoutSection, NewResp, SessionsResp, SessionNode } from '../model/Models';
+import { SseClient } from '../model/Push';
+import {
+  DoneInfo,
+  LayoutSection,
+  NewResp,
+  PushHelloEvent,
+  PushSessionsEvent,
+  SessionsResp,
+  SessionNode
+} from '../model/Models';
 import { ChatView } from '../components/ChatView';
 import { DevWebView } from '../components/DevWebView';
 import { SessionList } from '../components/SessionList';
@@ -35,15 +45,115 @@ struct Index {
   @State newText: string = '';
   private listTimer: number = -1;
   private prefs: preferences.Preferences | null = null;
+  private sse: SseClient | null = null;
+  private pushOn: boolean = false;
+  private pushGen: number = 0;
+  private pushRetry: number = 0;
+  private pushTimer: number = -1;
+  private lastSync: number = 0;
 
   aboutToAppear(): void {
     this.init();
   }
 
   aboutToDisappear(): void {
+    this.stopPush();
     if (this.listTimer >= 0) {
       clearInterval(this.listTimer);
       this.listTimer = -1;
+    }
+  }
+
+  // ---------- SSE 推送（会话列表/状态变化；不可用时自动回退到 5s 轮询） ----------
+  private startPush(): void {
+    this.stopPush();
+    this.pushGen++;
+    const gen: number = this.pushGen;
+    const client: SseClient = new SseClient();
+    this.sse = client;
+    client.start(Api.pushUrl(''), {
+      onEvent: (ev: string, data: string) => {
+        if (gen !== this.pushGen) {
+          return;
+        }
+        this.onPushEvent(ev, data);
+      },
+      onClosed: (reason: string) => {
+        if (gen !== this.pushGen) {
+          return;
+        }
+        this.pushOn = false;
+        this.sse = null;
+        hilog.warn(0x0000, 'CDW', 'list push closed: %{public}s', reason);
+        if (reason.startsWith('http401') || reason.startsWith('http429')) {
+          // 认证/限速失败不反复重试，交给 5s 轮询兜底
+          return;
+        }
+        this.schedulePushReconnect(gen);
+      }
+    });
+  }
+
+  private schedulePushReconnect(gen: number): void {
+    if (this.pushTimer >= 0) {
+      clearTimeout(this.pushTimer);
+      this.pushTimer = -1;
+    }
+    const delay: number = Math.min(30000, 2000 * Math.pow(2, Math.min(4, this.pushRetry)));
+    this.pushRetry++;
+    this.pushTimer = setTimeout(() => {
+      this.pushTimer = -1;
+      if (gen !== this.pushGen) {
+        return;
+      }
+      this.startPush();
+    }, delay);
+  }
+
+  private stopPush(): void {
+    this.pushGen++;
+    this.pushOn = false;
+    if (this.pushTimer >= 0) {
+      clearTimeout(this.pushTimer);
+      this.pushTimer = -1;
+    }
+    if (this.sse !== null) {
+      const s: SseClient = this.sse;
+      this.sse = null;
+      s.stop();
+    }
+  }
+
+  private onPushEvent(ev: string, data: string): void {
+    hilog.info(0x0000, 'CDW', 'list push event=%{public}s len=%{public}d', ev, data.length);
+    if (ev === 'hello') {
+      this.pushOn = true;
+      this.pushRetry = 0;
+      // 已连上/重连：若距上次同步超过 2s，回退到 /api/sessions 补齐
+      if (Date.now() - this.lastSync > 2000) {
+        this.loadLayout();
+      }
+      return;
+    }
+    if (ev === 'sessions') {
+      let d: PushSessionsEvent;
+      try {
+        d = JSON.parse(data) as PushSessionsEvent;
+      } catch (e) {
+        return;
+      }
+      if (d.layout === undefined) {
+        return;
+      }
+      this.layout = d.layout;
+      this.archived = d.archived ?? [];
+      this.hint = '';
+      this.lastSync = Date.now();
+      this.trackStatus(this.layout);
+      return;
+    }
+    if (ev === 'resync') {
+      this.loadLayout();
     }
   }
 
@@ -103,9 +213,19 @@ struct Index {
         this.prevWorkingJson = '[]';
       }
       this.view = 'list';
+      this.lastSync = Date.now();
       this.loadLayout();
+      this.startPush();
       this.listTimer = setInterval(() => {
-        if (this.view !== 'settings' && this.view !== 'devweb') {
+        if (this.view === 'settings' || this.view === 'devweb') {
+          return;
+        }
+        if (!this.pushOn) {
+          // 推送不可用：保持原有 5s 轮询兜底
+          this.loadLayout();
+          return;
+        }
+        if (Date.now() - this.lastSync > 30000) {
           this.loadLayout();
         }
       }, 5000);
@@ -120,6 +240,7 @@ struct Index {
       this.layout = data.layout ?? [];
       this.archived = data.archived ?? [];
       this.hint = '';
+      this.lastSync = Date.now();
       this.trackStatus(this.layout);
     } catch (e) {
       this.hint = '连接失败: ' + (e as Error).message;
@@ -233,6 +354,8 @@ struct Index {
       // 忽略存储错误
     }
     this.view = 'list';
+    this.lastSync = Date.now();
+    this.startPush();
     await this.loadLayout();
     promptAction.showToast({ message: '已保存' });
   }

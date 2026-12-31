@@ -12,6 +12,7 @@ LAN URL + token are printed on startup.
 """
 import base64
 import ctypes
+from collections import OrderedDict
 import glob
 import hashlib
 import hmac
@@ -506,12 +507,63 @@ def transcript_path(sess):
 
 # ---------------------------------------------------------------- transcript
 
+TRANSCRIPT_WINDOW = 60      # first-screen window (after=0) and before/limit default
+TRANSCRIPT_MAX_LIMIT = 200
+TRANSCRIPT_MAX_GAP = 400    # after= gap larger than this is clamped to the latest window
+MAX_THINKING_CHARS = 3000   # each assistant turn's merged thinking block is capped (head + tail)
+TURN_THINK_KEY = "__turn_thinking__"
+TURN_THINK_RAW = "__turn_thinking_raw__"
+
 _cache_lock = threading.Lock()
-_cache = {}  # path -> {"ident": (dev, ino), "offset": bytes_parsed, "items": [...], "seen": {...}}
+_cache = OrderedDict()  # path -> {"ident", "offset", "items", "seen", "rev", "chars", "dirty_from"}
+_cache_locks = {}  # path -> Lock serializing incremental parses (HTTP threads + push watcher)
+CACHE_MAX_PATHS = 60
+CACHE_MAX_CHARS = 40_000_000
+
+
+def _cache_touch(path):
+    """Move path to MRU end and evict least-recently-used transcripts beyond the budget."""
+    with _cache_lock:
+        ent = _cache.get(path)
+        if ent is None:
+            return
+        try:
+            _cache.move_to_end(path)
+        except Exception:
+            pass
+        total = sum(e.get("chars", 0) for e in _cache.values())
+        while len(_cache) > CACHE_MAX_PATHS or (total > CACHE_MAX_CHARS and len(_cache) > 1):
+            old_path, old_ent = next(iter(_cache.items()))
+            if old_path == path:
+                break
+            _cache.pop(old_path, None)
+            total -= old_ent.get("chars", 0)
+
+
+def _transcript_lock(path):
+    with _cache_lock:
+        lk = _cache_locks.get(path)
+        if lk is None:
+            lk = _cache_locks[path] = threading.Lock()
+            if len(_cache_locks) > 240:
+                for k in list(_cache_locks.keys()):
+                    if k != path and k not in _cache:
+                        _cache_locks.pop(k, None)
+        return lk
 
 
 def clean_ws(s):
     return re.sub(r"[\u200b\ufeff\u200d]", "", s or "").strip()
+
+
+def _cap_text(s, limit=MAX_THINKING_CHARS):
+    """Cap long text keeping head + tail. Returns (text, truncated)."""
+    if len(s) <= limit:
+        return s, False
+    head = limit * 3 // 4
+    tail = limit - head
+    omitted = len(s) - head - tail
+    return (s[:head].rstrip() + "\n…（中间省略 %d 字）…\n" % omitted + s[-tail:].lstrip()), True
 
 
 IMAGE_EXT_RE = re.compile(r"\.(png|jpe?g|gif|webp|bmp)$", re.I)
@@ -546,14 +598,21 @@ def _embed_get(ref):
         return _embed_store.get(ref)
 
 
-def _consume_record(o, items, seen):
+def _track(track, idx):
+    if track is not None and idx < track[0]:
+        track[0] = idx
+
+
+def _consume_record(o, items, seen, track=None):
+    """Consume one JSONL record. Returns True if items was appended to or updated.
+    track (optional [int]) receives the lowest item index appended/updated."""
     if o.get("isSidechain"):
-        return
+        return False
     t = o.get("type")
     ts = o.get("timestamp")
     if t == "user":
         if o.get("isMeta"):
-            return
+            return False
         msg = o.get("message") or {}
         content = msg.get("content")
         texts = []
@@ -578,7 +637,7 @@ def _consume_record(o, items, seen):
                                 "ref": _remember_embed(media, data),
                             })
         if not texts and not images:
-            return
+            return False
         item = {
             "role": "user",
             "kind": "text",
@@ -587,58 +646,120 @@ def _consume_record(o, items, seen):
         }
         if images:
             item["images"] = images
+        _track(track, len(items))
         items.append(item)
-    elif t == "assistant":
-        msg = o.get("message") or {}
-        mid = msg.get("id") or o.get("uuid") or ""
-        bidx = o.get("apiBlockIndex", 0)
-        content = msg.get("content")
-        if not isinstance(content, list):
-            return
-        for b in content:
-            if not isinstance(b, dict):
+        # a visible user message starts a new turn: stop merging thinking into the previous block
+        seen.pop(TURN_THINK_KEY, None)
+        seen.pop(TURN_THINK_RAW, None)
+        return True
+    if t != "assistant":
+        return False
+    msg = o.get("message") or {}
+    mid = msg.get("id") or o.get("uuid") or ""
+    bidx = o.get("apiBlockIndex", 0)
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return False
+    changed = False
+    for b in content:
+        if not isinstance(b, dict):
+            continue
+        bt = b.get("type")
+        if bt == "text":
+            txt = b.get("text") or ""
+            if not clean_ws(txt):
                 continue
-            bt = b.get("type")
-            if bt == "text":
-                txt = b.get("text") or ""
-                if not clean_ws(txt):
-                    continue
-                key = (mid, bidx, "text")
-                if key in seen:
-                    items[seen[key]]["text"] = txt
+            key = (mid, bidx, "text")
+            if key in seen:
+                idx = seen[key]
+                if items[idx].get("text") != txt:
+                    items[idx]["text"] = txt
+                    _track(track, idx)
+                    changed = True
+            else:
+                idx = len(items)
+                seen[key] = idx
+                _track(track, idx)
+                items.append({
+                    "role": "assistant",
+                    "kind": "text",
+                    "text": txt,
+                    "ts": ts,
+                })
+                changed = True
+        elif bt == "thinking":
+            th = b.get("thinking") or ""
+            if not isinstance(th, str) or not clean_ws(th):
+                continue
+            key = (mid, bidx, "thinking")
+            if key in seen:
+                continue  # duplicate record for the same thinking block: keep idempotent
+            idx = seen.get(TURN_THINK_KEY)
+            if idx is not None and idx < len(items) and items[idx].get("kind") == "thinking":
+                # merge into this turn's single thinking block (raw kept only for the current turn)
+                raw = seen.get(TURN_THINK_RAW)
+                if not isinstance(raw, str):
+                    raw = items[idx].get("text") or ""
+                raw = (raw + "\n\n" + th) if raw else th
+                seen[TURN_THINK_RAW] = raw
+                seen[key] = idx
+                shown, truncated = _cap_text(raw)
+                it = items[idx]
+                it["text"] = shown
+                it["parts"] = int(it.get("parts") or 1) + 1
+                it["chars"] = len(raw)
+                if truncated:
+                    it["truncated"] = True
                 else:
-                    seen[key] = len(items)
-                    items.append({
-                        "role": "assistant",
-                        "kind": "text",
-                        "text": txt,
-                        "ts": ts,
-                    })
-            elif bt == "tool_use" and b.get("name") == "SendUserFile":
-                key = (mid, bidx, "files", b.get("id") or "")
-                if key in seen:
-                    continue
+                    it.pop("truncated", None)
+                _track(track, idx)
+                changed = True
+            else:
                 seen[key] = len(items)
-                inp = b.get("input") or {}
-                files = []
-                for fp in (inp.get("files") or []):
-                    if not isinstance(fp, str) or not fp.strip():
-                        continue
-                    norm = fp.replace("\\", "/")
-                    files.append({
-                        "path": norm,
-                        "name": norm.rsplit("/", 1)[-1],
-                        "image": bool(IMAGE_EXT_RE.search(norm)),
-                    })
-                if files:
-                    items.append({
-                        "role": "assistant",
-                        "kind": "files",
-                        "caption": inp.get("caption") or "",
-                        "files": files,
-                        "ts": ts,
-                    })
-            # other tool_use / tool_result / thinking blocks are not shown on the phone
+                seen[TURN_THINK_KEY] = len(items)
+                seen[TURN_THINK_RAW] = th
+                shown, truncated = _cap_text(th)
+                it = {
+                    "role": "assistant",
+                    "kind": "thinking",
+                    "text": shown,
+                    "ts": ts,
+                    "parts": 1,
+                    "chars": len(th),
+                }
+                if truncated:
+                    it["truncated"] = True
+                _track(track, len(items))
+                items.append(it)
+                changed = True
+        elif bt == "tool_use" and b.get("name") == "SendUserFile":
+            key = (mid, bidx, "files", b.get("id") or "")
+            if key in seen:
+                continue
+            seen[key] = len(items)
+            inp = b.get("input") or {}
+            files = []
+            for fp in (inp.get("files") or []):
+                if not isinstance(fp, str) or not fp.strip():
+                    continue
+                norm = fp.replace("\\", "/")
+                files.append({
+                    "path": norm,
+                    "name": norm.rsplit("/", 1)[-1],
+                    "image": bool(IMAGE_EXT_RE.search(norm)),
+                })
+            if files:
+                _track(track, len(items))
+                items.append({
+                    "role": "assistant",
+                    "kind": "files",
+                    "caption": inp.get("caption") or "",
+                    "files": files,
+                    "ts": ts,
+                })
+                changed = True
+        # other tool_use / tool_result / redacted_thinking blocks are not shown on the phone
+    return changed
 
 
 def parse_transcript(path):
@@ -660,8 +781,22 @@ def parse_transcript(path):
     return items
 
 
+def _items_chars(items):
+    n = 0
+    for it in items:
+        n += len(it.get("text") or "") + len(it.get("caption") or "")
+    return n
+
+
 def get_transcript(path):
     """Incremental parse: only lines appended since the last call are processed."""
+    with _transcript_lock(path):
+        items = _get_transcript_locked(path)
+    _cache_touch(path)
+    return items
+
+
+def _get_transcript_locked(path):
     try:
         st = os.stat(path)
     except OSError:
@@ -682,6 +817,8 @@ def get_transcript(path):
         if last_nl < 0:
             return ent["items"]
         consumed = last_nl + 1
+        track = [1 << 30]
+        changed = False
         for line in raw[:consumed].decode("utf-8", "replace").splitlines():
             line = line.strip()
             if not line:
@@ -690,12 +827,19 @@ def get_transcript(path):
                 o = json.loads(line)
             except Exception:
                 continue
-            _consume_record(o, ent["items"], ent["seen"])
+            if _consume_record(o, ent["items"], ent["seen"], track):
+                changed = True
         ent["offset"] += consumed
+        if changed:
+            ent["rev"] = ent.get("rev", 0) + 1
+            prev_dirty = ent.get("dirty_from")
+            ent["dirty_from"] = track[0] if prev_dirty is None else min(prev_dirty, track[0])
+            ent["chars"] = _items_chars(ent["items"])
         return ent["items"]
     items = []
     seen = {}
     offset = 0
+    changed = False
     try:
         with open(path, "rb") as f:
             while True:
@@ -710,15 +854,299 @@ def get_transcript(path):
                     o = json.loads(line.decode("utf-8", "replace"))
                 except Exception:
                     continue
-                _consume_record(o, items, seen)
+                if _consume_record(o, items, seen):
+                    changed = True
     except OSError:
         return []
-    ent = {"ident": ident, "offset": offset, "items": items, "seen": seen}
+    ent = {"ident": ident, "offset": offset, "items": items, "seen": seen,
+           "rev": 1 if changed else 0, "chars": _items_chars(items), "dirty_from": None}
     with _cache_lock:
-        if len(_cache) > 60:
-            _cache.clear()
         _cache[path] = ent
+        try:
+            _cache.move_to_end(path)
+        except Exception:
+            pass
     return items
+
+
+# ---------------------------------------------------------------- push (SSE)
+# GET /api/events[?session=<sid>][&sessions=0]  (t/k via query or X-Token/X-Key headers)
+# Server-sent events:
+#   hello      first frame: {seq, epoch, sessionsVersion, session?, total?, status?, title?}
+#   transcript new/updated transcript slice for a subscribed session:
+#              {seq, session, start, total, messages, status, title, reset?}
+#              (client tracks base+len == total; on reconnect it re-syncs via /api/transcript?after=)
+#   sessions   layout changed: {seq, version, layout, archived}
+#   resync     subscriber fell behind (slow consumer): refetch current state
+# A comment heartbeat (": hb") is sent every PUSH_HEARTBEAT seconds so reverse proxies
+# (nginx proxy_read_timeout 300s) keep the stream open.
+
+PUSH_HEARTBEAT = 10.0
+PUSH_TICK = 0.15
+PUSH_MAX_SUBS = 64
+PUSH_MAX_SUBS_PER_CLIENT = 8
+
+_push_lock = threading.Lock()
+_push_state = {
+    "seq": 0,
+    "version": 0,
+    "epoch": "%d" % int(time.time()),
+    "subs": {},
+    "next_id": 1,
+}
+_push_watch_lock = threading.Lock()
+_push_watch = {}  # sid -> {"total", "rev", "status", "title", "path", "gone"}
+
+
+class _PushSub:
+    def __init__(self, sid, want_sessions, peer):
+        self.sid = sid
+        self.want_sessions = want_sessions
+        self.peer = peer
+        self.q = queue.Queue(maxsize=256)
+
+
+def _push_frame(ev, eid, obj):
+    return ("event: %s\nid: %s\ndata: %s\n\n" % (
+        ev, eid, json.dumps(obj, ensure_ascii=False, separators=(",", ":")))).encode("utf-8")
+
+
+def _push_broadcast(ev, obj, sid=None, sessions_event=False, bump_version=False):
+    with _push_lock:
+        _push_state["seq"] += 1
+        seq = _push_state["seq"]
+        if bump_version:
+            _push_state["version"] += 1
+            obj["version"] = _push_state["version"]
+        obj["seq"] = seq
+        eid = "%s-%d" % (_push_state["epoch"], seq)
+        frame = _push_frame(ev, eid, obj)
+        subs = list(_push_state["subs"].values())
+    resync_frame = None
+    for sub in subs:
+        if sessions_event:
+            if not sub.want_sessions:
+                continue
+        elif sid is None or sub.sid != sid:
+            continue
+        try:
+            sub.q.put_nowait(frame)
+        except queue.Full:
+            try:
+                while True:
+                    sub.q.get_nowait()
+            except queue.Empty:
+                pass
+            if resync_frame is None:
+                resync_frame = _push_frame("resync", eid, {"seq": seq, "reason": "overflow"})
+            try:
+                sub.q.put_nowait(resync_frame)
+            except queue.Full:
+                pass
+
+
+def _watch_snapshot(sid):
+    """Resolve a session's transcript state for a new SSE subscriber (hello frame)."""
+    sess = find_session(sid)
+    if not sess:
+        return {"total": 0, "rev": 0, "status": "offline", "title": "", "path": None, "gone": True}, []
+    tp = transcript_path(sess)
+    items = get_transcript(tp) if tp else []
+    with _cache_lock:
+        ent = _cache.get(tp) if tp else None
+        rev = ent.get("rev", 0) if ent else 0
+        total = len(ent["items"]) if ent else 0
+    return {
+        "total": total,
+        "rev": rev,
+        "status": sess.get("status", "offline"),
+        "title": sess.get("title") or "",
+        "path": tp,
+        "gone": False,
+    }, items
+
+
+def _watch_take(path):
+    """Parse pending lines for a watched transcript and return
+    (items, total, rev, dirty_from). dirty_from = lowest item index appended/updated
+    since the previous take (cleared here); None when unknown."""
+    if not path:
+        return [], 0, 0, None
+    with _transcript_lock(path):
+        _get_transcript_locked(path)
+        with _cache_lock:
+            ent = _cache.get(path)
+            if ent is None:
+                return [], 0, 0, None
+            dirty = ent.get("dirty_from")
+            ent["dirty_from"] = None
+            return ent["items"], len(ent["items"]), ent.get("rev", 0), dirty
+
+
+def _watch_prime(sid, snap):
+    with _push_watch_lock:
+        if sid not in _push_watch:
+            _push_watch[sid] = dict(snap)
+
+
+def _scan_session_store():
+    out = []
+    for root in _session_store_roots():
+        try:
+            with os.scandir(root) as it:
+                accts = [e.path for e in it if e.is_dir()]
+        except OSError:
+            continue
+        for acct in accts:
+            try:
+                with os.scandir(acct) as it:
+                    wss = [e.path for e in it if e.is_dir()]
+            except OSError:
+                continue
+            for ws in wss:
+                try:
+                    with os.scandir(ws) as it:
+                        for e in it:
+                            if not (e.name.startswith("local_") and e.name.endswith(".json")):
+                                continue
+                            try:
+                                st = e.stat()
+                                out.append((e.path, st.st_mtime_ns, st.st_size))
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+    out.sort()
+    return tuple(out)
+
+
+def _sessions_fingerprint():
+    files = _scan_session_store()
+    live = []
+    try:
+        with os.scandir(LIVE_DIR) as it:
+            for e in it:
+                if not e.name.endswith(".json"):
+                    continue
+                try:
+                    st = e.stat()
+                    alive = False
+                    try:
+                        with open(e.path, encoding="utf-8") as f:
+                            alive = _pid_alive((json.load(f) or {}).get("pid"))
+                    except Exception:
+                        alive = False
+                    live.append((e.path, st.st_mtime_ns, st.st_size, alive))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    live.sort()
+    prefs = []
+    for name in ("Claude-3p", "Claude"):
+        cfg = os.path.join(LOCALAPPDATA, name, "claude_desktop_config.json")
+        try:
+            st = os.stat(cfg)
+            prefs.append((cfg, st.st_mtime_ns, st.st_size))
+        except OSError:
+            pass
+    return (files, tuple(live), tuple(prefs))
+
+
+def _push_watch_transcripts():
+    with _push_lock:
+        watched = sorted({s.sid for s in _push_state["subs"].values() if s.sid})
+    with _push_watch_lock:
+        for sid in [k for k in _push_watch if k not in watched]:
+            _push_watch.pop(sid, None)
+    for sid in watched:
+        sess = find_session(sid)
+        if not sess:
+            snap = {"total": 0, "rev": 0, "status": "offline", "title": "", "path": None, "gone": True}
+            items = []
+            total = 0
+            rev = 0
+            dirty = None
+        else:
+            tp = transcript_path(sess)
+            items, total, rev, dirty = _watch_take(tp)
+            snap = {
+                "total": total,
+                "rev": rev,
+                "status": sess.get("status", "offline"),
+                "title": sess.get("title") or "",
+                "path": tp,
+                "gone": False,
+            }
+        with _push_watch_lock:
+            prev = _push_watch.get(sid)
+            if prev is None:
+                _push_watch[sid] = dict(snap)
+                continue
+            if (snap["total"] == prev["total"] and snap["rev"] == prev["rev"] and
+                    snap["path"] == prev["path"] and snap["status"] == prev["status"] and
+                    snap["title"] == prev["title"] and snap["gone"] == prev["gone"]):
+                continue
+            _push_watch[sid] = dict(snap)
+        if snap["gone"]:
+            _push_broadcast("transcript", {
+                "session": sid, "start": 0, "total": 0, "messages": [],
+                "status": "offline", "title": prev.get("title") or "", "gone": True,
+            }, sid=sid)
+            continue
+        msgs = []
+        start = total
+        reset = False
+        if snap["path"] != prev["path"] or total < prev["total"]:
+            reset = True
+            start = max(0, total - TRANSCRIPT_WINDOW)
+        elif total > prev["total"]:
+            start = prev["total"]
+            if dirty is not None and dirty < start:
+                start = max(0, dirty)
+        elif rev != prev["rev"]:
+            # in-place update (e.g. the turn's merged thinking block grew, or streamed text)
+            start = total - 1 if total > 0 else 0
+            if dirty is not None and dirty < start:
+                start = max(0, dirty)
+        if start < total or reset:
+            msgs = items[start:total]
+        _push_broadcast("transcript", {
+            "session": sid, "start": start, "total": total, "messages": msgs,
+            "status": snap["status"], "title": snap["title"], "reset": reset,
+        }, sid=sid)
+
+
+def _push_watch_sessions(prev_fp, prev_layout):
+    """Returns (fp, layout_json). Broadcasts a sessions event when the layout changed."""
+    fp = _sessions_fingerprint()
+    if fp == prev_fp:
+        return prev_fp, prev_layout
+    _bust_records()
+    lay = build_layout()
+    cur = json.dumps(lay, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    if prev_layout is not None and cur != prev_layout:
+        _push_broadcast("sessions", {
+            "type": "sessions",
+            "layout": lay.get("layout") or [],
+            "archived": lay.get("archived") or [],
+        }, sessions_event=True, bump_version=True)
+    return fp, cur
+
+
+def _push_watcher():
+    last_fp = None
+    last_layout = None
+    tick = 0
+    while True:
+        tick += 1
+        try:
+            if tick == 1 or tick % 4 == 0:
+                last_fp, last_layout = _push_watch_sessions(last_fp, last_layout)
+            _push_watch_transcripts()
+        except Exception as e:
+            sys.stderr.write("[%s] push watcher error: %r\n" % (time.strftime("%H:%M:%S"), e))
+        time.sleep(PUSH_TICK)
 
 
 # ---------------------------------------------------------------- send path
@@ -855,9 +1283,18 @@ def lan_ip():
 class Handler(BaseHTTPRequestHandler):
     server_version = "ClaudeDesktopWeb/0.1"
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
 
     def log_message(self, fmt, *args):
         sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
+
+    def log_request(self, code="-", size="-"):
+        # SSE 订阅 URL 的查询串里有 t/k 凭据，落盘日志时去掉
+        if self.path.split("?", 1)[0] == "/api/events":
+            self.log_message('"%s %s %s" %s -',
+                             self.command, "/api/events", self.request_version, code)
+            return
+        super().log_request(code, size)
 
     def _client_key(self):
         peer = (self.client_address or ("",))[0]
@@ -925,6 +1362,80 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
         self._json(401, {"ok": False, "error": "unauthorized"})
+
+    def _sse_chunk(self, data):
+        self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
+        self.wfile.flush()
+
+    def _sse(self, u):
+        q = parse_qs(u.query)
+        sid = (q.get("session") or [""])[0]
+        want_sessions = (q.get("sessions") or ["1"])[0].lower() not in ("0", "false", "no")
+        peer = self._client_key()
+        snap = None
+        if sid:
+            snap, _ = _watch_snapshot(sid)
+            _watch_prime(sid, snap)
+        with _push_lock:
+            if len(_push_state["subs"]) >= PUSH_MAX_SUBS:
+                self._json(503, {"ok": False, "error": "too many push subscribers"})
+                return
+            if sum(1 for s in _push_state["subs"].values() if s.peer == peer) >= PUSH_MAX_SUBS_PER_CLIENT:
+                self._json(429, {"ok": False, "error": "too many push subscribers"})
+                return
+            sub = _PushSub(sid, want_sessions, peer)
+            sub_id = _push_state["next_id"]
+            _push_state["next_id"] = sub_id + 1
+            _push_state["subs"][sub_id] = sub
+            seq = _push_state["seq"]
+            epoch = _push_state["epoch"]
+            version = _push_state["version"]
+        hello = {"ok": True, "seq": seq, "epoch": epoch, "sessionsVersion": version}
+        if sid:
+            hello["session"] = sid
+            hello["total"] = snap["total"] if snap else 0
+            hello["status"] = snap["status"] if snap else "offline"
+            hello["title"] = snap["title"] if snap else ""
+            if snap and snap.get("gone"):
+                hello["gone"] = True
+        self.close_connection = True
+        t_open = time.time()
+        frames = 0
+        reason = "eof"
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache, no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.connection.settimeout(120)
+            self._sse_chunk(_push_frame("hello", "%s-%d" % (epoch, seq), hello))
+            sys.stderr.write("[%s] sse open sid=%s peer=%s sessions=%d\n" % (
+                time.strftime("%H:%M:%S"), (sid[:16] or "-"), peer, 1 if want_sessions else 0))
+            last_hb = time.time()
+            while True:
+                try:
+                    item = sub.q.get(timeout=5.0)
+                except queue.Empty:
+                    if time.time() - last_hb >= PUSH_HEARTBEAT:
+                        self._sse_chunk(b": hb\n\n")
+                        last_hb = time.time()
+                    continue
+                self._sse_chunk(item)
+                frames += 1
+                last_hb = time.time()
+        except Exception as e:
+            reason = "write_err:%s" % type(e).__name__
+        finally:
+            with _push_lock:
+                _push_state["subs"].pop(sub_id, None)
+            try:
+                sys.stderr.write("[%s] sse close sid=%s peer=%s dur=%.1fs frames=%d (%s)\n" % (
+                    time.strftime("%H:%M:%S"), (sid[:16] or "-"), peer,
+                    time.time() - t_open, frames, reason))
+            except Exception:
+                pass
 
     def _json(self, code, obj):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -1249,6 +1760,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self._auth():
             self._deny()
             return
+        if u.path == "/api/events":
+            self._sse(u)
+            return
         if u.path == "/api/actions":
             try:
                 r = helper.call({"cmd": "actions"}, timeout=20)
@@ -1270,6 +1784,15 @@ class Handler(BaseHTTPRequestHandler):
                 after = int((q.get("after") or ["0"])[0])
             except ValueError:
                 after = 0
+            try:
+                before = int((q.get("before") or ["0"])[0])
+            except ValueError:
+                before = 0
+            try:
+                limit = int((q.get("limit") or [str(TRANSCRIPT_WINDOW)])[0])
+            except ValueError:
+                limit = TRANSCRIPT_WINDOW
+            limit = max(1, min(limit, TRANSCRIPT_MAX_LIMIT))
             sess = find_session(sid)
             if not sess:
                 self._json(404, {"ok": False, "error": "session not found"})
@@ -1277,20 +1800,27 @@ class Handler(BaseHTTPRequestHandler):
             tp = transcript_path(sess)
             items = get_transcript(tp) if tp else []
             total = len(items)
-            start = 0
-            if after <= 0:
-                if total > 300:
-                    start = total - 300
+            if before > 0:
+                # 向上加载更早消息：返回 [before-limit, before) 切片
+                end = min(before, total)
+                start = max(0, end - limit)
+                msgs = items[start:end]
+            elif after <= 0:
+                start = max(0, total - limit)
+                msgs = items[start:total]
             else:
-                start = after
-            if start > total:
-                start = total
+                start = min(after, total)
+                if total - start > TRANSCRIPT_MAX_GAP:
+                    # 掉线太久：只返回最新窗口（start 会跳变，客户端按 after=0 重载）
+                    start = max(0, total - limit)
+                msgs = items[start:total]
             resp = {
                 "ok": True,
                 "total": total,
                 "start": start,
-                "messages": items[start:],
+                "messages": msgs,
                 "session": sess,
+                "hasEarlier": start > 0,
             }
             resp["status"] = sess.get("status", "offline")
             self._json(200, resp)
@@ -1578,6 +2108,7 @@ def main():
     print("本机:  http://127.0.0.1:%d/?t=%s&k=%s" % (PORT, TOKEN, API_KEY))
     print("按 Ctrl+C 停止")
     print("=" * 64)
+    threading.Thread(target=_push_watcher, name="push-watcher", daemon=True).start()
     try:
         httpd = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     except OSError as e:

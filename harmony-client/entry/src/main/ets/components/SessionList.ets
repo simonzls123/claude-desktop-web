@@ -43,7 +43,7 @@ export struct SessionList {
   @State closedGroups: string[] = [];
   @State openNodes: string[] = [];
   @State keyword: string = '';
-  @State filterMode: string = 'all';
+  @State filterMode: string = 'active';
 
   private pushNode(out: ListItem[], n: SessionNode, depth: number, showWs: boolean, prefix: string): void {
     out.push({
@@ -381,14 +381,6 @@ export struct SessionList {
         .onChange((v: string) => { this.keyword = v; })
       Row() {
         Row() {
-          Text('默认')
-            .fontSize(13)
-            .fontWeight(this.filterMode === 'all' ? FontWeight.Bold : FontWeight.Normal)
-            .fontColor(this.filterMode === 'all' ? C_TEXT : C_MUTED)
-            .padding({ left: 14, right: 14, top: 6, bottom: 6 })
-            .backgroundColor(this.filterMode === 'all' ? C_PANEL : Color.Transparent)
-            .borderRadius(8)
-            .onClick(() => { this.filterMode = 'all'; })
           Text('进行中 ' + this.workingTotal().toString() +
             (this.doneList.length > 0 ? ' · 完成 ' + this.doneList.length.toString() : ''))
             .fontSize(13)
@@ -398,6 +390,14 @@ export struct SessionList {
             .backgroundColor(this.filterMode === 'active' ? C_PANEL : Color.Transparent)
             .borderRadius(8)
             .onClick(() => { this.filterMode = 'active'; })
+          Text('默认')
+            .fontSize(13)
+            .fontWeight(this.filterMode === 'all' ? FontWeight.Bold : FontWeight.Normal)
+            .fontColor(this.filterMode === 'all' ? C_TEXT : C_MUTED)
+            .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+            .backgroundColor(this.filterMode === 'all' ? C_PANEL : Color.Transparent)
+            .borderRadius(8)
+            .onClick(() => { this.filterMode = 'all'; })
         }
         .backgroundColor(C_TAG_BG)
         .borderRadius(10)

@@ -15,8 +15,10 @@
 
 ## 功能特性
 
-- **会话列表**：按桌面侧栏还原的分组 / 工作区 / 嵌套子会话层级；搜索；「默认 / 进行中」筛选；刚完成的任务标记「刚完成」（24 小时内）。
+- **会话列表**：按桌面侧栏还原的分组 / 工作区 / 嵌套子会话层级；搜索；「进行中 / 默认」筛选（App 默认选中「进行中」）；刚完成的任务标记「刚完成」（24 小时内）。
 - **聊天**：Markdown 渲染（标题、列表、表格、代码块、链接可点）、Claude 发来的图片/文件、用户发送的图片、停止按钮、审批按钮（Allow / Deny）。
+- **thinking 过程块**：同一 assistant 回合的多个 thinking 合并为一条可折叠「思考过程」块（弱化灰字，默认折叠时单行预览**最新**思考内容末尾（按显示宽度自适应一屏，半角/全角计宽），点击展开全文、默认跟随到底部看最新，可长按复制/滚动；超长截断保留首尾，单块 ≤ 约 3k 字）；旧会话（无 thinking）不受影响。
+- **实时推送（SSE）**：`GET /api/events` 长连接推送指定会话的 transcript 增量与会话列表/状态变化（实测文件落盘到手机显示约 0.1~1s）；事件带 `id`/`seq`/`start`/`total` 偏移，断线自动重连后回退到 `/api/transcript?after=` 补齐；推送不可用时自动降级回原有轮询（聊天 900ms、列表 5s），另保留低频安全兜底。
 - **发送与控制**：发送文本或图片（相册选图 → 压缩 → 粘贴进输入框）、停止生成、按工作区新建会话（可带首句）、桌面端打开指定会话。
 - **两层验证**：访问码（`token`）+ 长密钥（`key`）必须同时正确（请求头 `X-Token`/`X-Key` 或查询参数 `?t=&k=`），每 IP 认证失败限速。
 - **调试网页转发 `/web/<端口>/`**：手机直接打开电脑上跑着的开发服务器页面（Vite 等，任意 1024–65535 端口），页面里的同源 `/api/...`、`localhost:<其它端口>` 调用、WebSocket(HMR) 一并转发；App 内置 ArkWeb 调试页用文档启动脚本改写页面请求；聊天里出现 `http://localhost:<端口>/...` 可直接点击打开。
@@ -47,7 +49,8 @@
 
 - **读侧**：桥直接 tail 桌面端当前会话的 JSONL（`~/.claude/projects/<编码后的 cwd>/<cliSessionId>.jsonl`），本地会话 ID（`local_<uuid>`）到 `cliSessionId` 的映射在
   `%LOCALAPPDATA%\Claude-3p\claude-code-sessions\<账号>\<工作区>\local_*.json`；运行状态在 `~/.claude/sessions/<pid>.json`。
-  会话 JSONL 很大（可达数百 MB），桥用字节偏移缓存做**增量解析**，轮询只读新增部分。
+  会话 JSONL 很大（可达数百 MB），桥用字节偏移缓存做**增量解析**，轮询/推送只读新增部分。缓存按字符预算 LRU 淘汰；首屏只下发最近 60 条（`before=` 可向上加载更早）；同一回合的多个 thinking 合并为一条并截断，避免条目/缓存膨胀。
+- **推送侧**：后台 watcher 线程约 0.15s 轮询被订阅会话的 JSONL 大小与解析脏区（含原地更新），约 0.6s 检查会话存储/状态文件指纹；有变化即向 SSE 订阅者广播 `transcript` / `sessions` 事件。同一回合的 thinking 合并块增长属于「原地更新」，事件会带上最早变化的条目下标并重发尾部切片。
 - **写侧**：不另起 CLI，而是通过 UIA 操作已打开的桌面窗口：侧栏条目点击/深链接打开会话 → 聚焦输入框（ProseMirror，名称 "Prompt"）→ 剪贴板粘贴 → 回车；停止 = 点击 "Stop"；审批 = 点击 Allow/Deny 按钮。
   桌面被锁屏/失焦时，纯文字发送走 `ValuePattern.SetValue` + `Invoke` 的 UIA 兜底（图片粘贴需要解锁）。
 - 桌面端存在多个 `RootWebArea` 文档（外层壳 + 内层 `app://localhost/epitaxy/...`），`uia_helper.ps1` 的 `Get-Root` 会按名称/URL 过滤到内层文档。
@@ -77,11 +80,13 @@ claude-desktop-web/
 │   └── README.md             # 中转部署、安全与运维手册
 └── harmony-client/           # 鸿蒙原生客户端（HarmonyOS 5+/7，ArkTS）
     ├── entry/src/main/ets/
-    │   ├── pages/Index.ets            # 设置 / 列表 / 聊天 / 调试网页 四态切换
-    │   ├── components/SessionList.ets # 会话树、搜索、进行中/完成筛选
-    │   ├── components/ChatView.ets    # 聊天页（轮询、Markdown、图片、发图、停止、审批、可点链接）
+    │   ├── pages/Index.ets            # 设置 / 列表 / 聊天 / 调试网页 四态切换（列表 SSE 推送）
+    │   ├── components/SessionList.ets # 会话树、搜索、进行中/默认筛选（默认进行中）
+    │   ├── components/ChatView.ets    # 聊天页（SSE 推送+轮询兜底、列表懒加载、Markdown、图片、发图、停止、审批、可点链接）
+    │   ├── components/ThinkBlock.ets  # 合并「思考过程」折叠块（尾部预览、展开跟随底部、长按复制）
     │   ├── components/DevWebView.ets  # 内置 ArkWeb 调试页 + 文档启动脚本改写请求
     │   ├── model/Api.ets / Models.ets # HTTP 封装与数据类型
+    │   ├── model/Push.ets             # SSE 客户端（http.requestInStream 流式解析）
     │   └── util/Md.ets / Fmt.ets / Theme.ets
     ├── build.bat / README.md          # 命令行构建与安装说明
     └── AppScope / entry/src/main/module.json5 ...
@@ -126,8 +131,9 @@ claude-desktop-web/
 
 - **两层验证**：除 `/`、`/sw.js`、`/manifest.webmanifest`、图标和 `/api/ping` 外，所有 `/api/*`、`/web/*` 请求都要求同时具备：
   - 请求头 `X-Token: <token>` 与 `X-Key: <key>`，或
-  - 查询参数 `?t=<token>&k=<key>`（图片、WebView、WebSocket 升级等无法带自定义头的场景使用）。
+  - 查询参数 `?t=<token>&k=<key>`（图片、WebView、SSE 推送 `/api/events`、WebSocket 升级等无法带自定义头的场景使用）。
   用 `hmac.compare_digest` 比较，避免时序侧信道。
+- **推送限流保护**：`/api/events` 与其它 `/api/*` 共用同一套每 IP 失败限速；另外限制并发订阅数（单 IP 最多 8 个、全局 64 个，超限返回 429/503）；`/api/events` 的访问日志不记录查询串（避免 t/k 落盘）。
 - **失败限速**：同一 IP 5 分钟内失败 10 次 → 返回 429 并锁定 15 分钟；当对端是 127.0.0.1（nginx 反代）时以 `X-Real-IP` 识别真实来源。
 - **调试页 cookie**：`/web/<端口>/?t=&k=` 通过后下发 HttpOnly cookie `cdw_wa`（授权）与 `cdw_dev=<端口>.<签名>`（目标端口，签名密钥由 `token|key` 派生，改 key 后旧 cookie 自动失效）。页面后续的绝对路径资源、`/api/...` 与 WebSocket 凭 cookie 路由到该 dev 端口（不带桥凭据时）。
 - **公网暴露注意**：公网 URL 含凭据，不要发到公开场合；nginx 侧关闭 access_log、加 `noindex`/`no-referrer`/`no-store`；泄露后改 `state.json` 并重启桥即可令旧链接与旧 cookie 失效。详见 [`relay/README.md`](relay/README.md)。
@@ -142,7 +148,8 @@ claude-desktop-web/
 |---|---|---|
 | `GET /api/ping` | — | 公开探活，返回 `{"ok": true, "name": "claude-desktop-web"}` |
 | `GET /api/sessions` | — | 会话布局 `{layout, archived}`：`layout` 为分组/工作区/会话树（含 `status`、`children`、`doneAt` 等） |
-| `GET /api/transcript` | `session=<sid>`、`after=<已读条数>` | 增量读取会话消息：`{start, messages:[{role, text, files, images, ...}], status, session:{title}}`，只解析 JSONL 新增部分 |
+| `GET /api/transcript` | `session=<sid>`、`after=<已读条数>`；或 `before=<起始下标>`+`limit=<条数>` 向上加载更早消息（默认/最大窗口 60/200 条） | 增量读取会话消息：`{total, start, messages, session, status, hasEarlier}`；消息 `kind` 为 `text` / `files` / `thinking`。`thinking` 是同一 assistant 回合合并后的思考块：`text`（超 3000 字截断保留首尾）、`parts`（合并段数）、`chars`（原文总字数）、`truncated`。`after` 与 `start`/`total` 为服务端条目下标，客户端用 `base + msgs.length` 续读 |
+| `GET /api/events` | `session=<sid>`（订阅该会话 transcript 增量，可选）、`sessions=0`（不订阅会话列表，默认订阅）、`t`/`k`（或 `X-Token`/`X-Key` 头） | SSE 推送（`text/event-stream`，chunked 长连接）。事件：`hello` `{seq, epoch, sessionsVersion, session?, total?, status?, title?}`；`transcript` `{seq, session, start, total, messages, status, title, reset?}`（覆盖 `[start, total)` 切片，含合并 thinking 块的原地更新）；`sessions` `{seq, version, layout, archived}`；`resync`（慢消费者积压后要求重取）。每帧带 `id: <epoch>-<seq>`；每 10s 发送 `: hb` 注释心跳保活（nginx `proxy_read_timeout 300s`）；重连后客户端按 hello/`after=` 补齐 |
 | `GET /api/state` | — | 桌面端 UI 状态：`{ok, active_sid, active_title, has_prompt, has_stop, prompt, foreground}` |
 | `POST /api/send` | `{session, text, images?: [{data_b64}]}` | 向指定会话发送（纯文本上限 20000 字）；图片会先落临时文件再粘贴进输入框 |
 | `POST /api/stop` | `{session}` | 点击桌面端 Stop 停止生成 |
@@ -178,7 +185,7 @@ claude-desktop-web/
 
 ## 鸿蒙原生客户端（harmony-client/）
 
-ArkTS / ArkUI Stage 模型，非 WebView 套壳。功能：会话树（分组/工作区/子会话折叠）、搜索、默认 / 进行中筛选、刚完成标记、聊天（Markdown、图片/附件、可点链接、发图、停止、审批按钮、按工作区新建会话）、连接设置（服务器地址 + 访问码 + 长密钥，本地 prefs 保存）、内置 ArkWeb 调试页。
+ArkTS / ArkUI Stage 模型，非 WebView 套壳。功能：会话树（分组/工作区/子会话折叠）、搜索、进行中 / 默认筛选（「进行中」在第一位且默认选中）、刚完成标记、聊天（SSE 推送 + 轮询兜底、合并 thinking 折叠块、首屏 60 条 + 加载更早、List 渲染、Markdown、图片/附件、可点链接、发图、停止、审批按钮、按工作区新建会话）、连接设置（服务器地址 + 访问码 + 长密钥，本地 prefs 保存）、内置 ArkWeb 调试页。
 
 - **构建**：安装 DevEco Studio（含 HarmonyOS SDK）→ 打开 `harmony-client/` → 登录华为账号并勾选自动签名 → `Run ▶`；或命令行（DevEco 默认装于 `D:\DevEcoStudio`）：
   ```powershell
@@ -214,7 +221,9 @@ ArkTS / ArkUI Stage 模型，非 WebView 套壳。功能：会话树（分组/�
 - **调试页接口 500**：请求已到达 Vite，但其后端（如 `vite.config` 里代理的 `127.0.0.1:5088`）没有启动。
 - **网页版 PWA 的 Service Worker / 通知**需要 HTTPS（`relay/` 或 Tailscale Serve 等）；局域网 HTTP 下页面可用但无法安装/通知。
 - **PowerShell 5.1 脚本**（`uia_helper.ps1`、`*.ps1`）含中文时必须保存为 **UTF-8 with BOM**，否则乱码。
-- 当前手机端聊天为轮询模式（聊天约 900 ms、列表约 5 s），尚未接入 WebSocket/SSE 推送；thinking 过程暂未显示。
+- **大会话**：首次打开某个大 JSONL（数百 MB）时桥会整文件解析一次（378 MB 实测约 1.4s），之后只增量读取；首屏只返回最近 60 条，顶部「加载更早消息」按 `before=` 每次再取 60 条；同一回合 thinking 合并 + 截断后大会话条目数约为合并前的 1/4，缓存按 40M 字符预算 LRU 淘汰。
+- **同步模式**：已由纯轮询升级为 SSE 推送（聊天/列表近实时）+ 轮询自动兜底（推送断开或不可用时聊天回到 900ms、列表回到 5s；推送在线时仅保留 20s/30s 低频安全轮询）。App 的审批按钮（`/api/actions`）仍为 2.2s 轮询。
+- **thinking 显示**：同一 assistant 回合的多个 thinking 块合并为一条「思考过程」块（默认折叠，单行预览最新思考内容末尾（一屏内自适应，半角/全角计宽），并随推送实时刷新；展开后默认跟随到底部，上滑阅读时不被拉回；超长截断保留首尾）。网页版与 App 行为一致；旧会话无 thinking 不受影响。
 
 ---
 

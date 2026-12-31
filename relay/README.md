@@ -118,6 +118,14 @@
   App 内置 ArkWeb 页面正常渲染出页面界面；`/web/5173/api/...` 等接口请求经桥到达 Vite（Vite 日志显示代理到后端 ECONNREFUSED → 500，属预期）；
   HMR WebSocket 亦经桥连到 Vite；聊天点 `http://localhost:4173/` 进入内置调试页并显示友好 502 提示（该端口未起服务）。测试用 Vite 已停止。
 
+## SSE 实时推送经 nginx 8444（2027-01-01 加入）
+
+- 桥新增 `GET /api/events`（SSE，`text/event-stream`，HTTP/1.1 chunked 长连接）推送指定会话的 transcript 增量与会话列表/状态变化；网页版与鸿蒙 App 均为「SSE 推送 + 断线/不可用时自动回退轮询」。
+- **nginx 现有配置无需改动**：`proxy_http_version 1.1`、`proxy_buffering off`、`proxy_cache off`、`proxy_read_timeout 300s` 已满足 SSE。桥每 10s 发送 `: hb` 注释心跳，连接不会触发 300s 读超时；`proxy_set_header Connection $connection_upgrade`（无 Upgrade 头时传 `close`）不影响 chunked 流式响应；`listen 8444 ssl http2` 下网页 EventSource（TLS + HTTP/1.1 或 HTTP/2）与 App `http.requestInStream`（HTTP/1.1）均正常。
+- 鉴权：EventSource / 流式请求无法带自定义请求头，凭据走查询参数 `?t=<访问码>&k=<长密钥>`（与图片/调试页一致），同样受两层验证与每 IP 失败限速（5 分钟 10 次 → 锁 15 分钟 429）；桥对 `/api/events` 的访问日志脱敏（不记录查询串）；并发订阅限制单 IP 8 个 / 全局 64 个（超限 429/503）。
+- 事件带 `id: <epoch>-<seq>` 与 `seq/start/total` 偏移；断线（隧道抖动、App 切后台/杀进程）后客户端自动重连，并通过 `/api/transcript?after=`（会话）/ `/api/sessions`（列表）补齐；推送失败时自动回退到原有 900ms / 5s 轮询。
+- 2027-01-01 验证：本地 `curl -N` 与公网 `https://your-domain.example:8444/api/events?t=…&k=…` 均收到 `hello` / `transcript` / `sessions` 事件（无认证/错 key 401）；手机 App（配置为公网 8444 地址）订阅后桥日志出现 `sse open ... peer=<真实客户端 IP>`（经 `X-Real-IP`），会话生成中收到 `push event=transcript`（JSONL 落盘到手机收到事件约 0.1~0.3s），心跳保活跨 300s 正常；重装/切前后台断开后自动重连并 `after=` 补齐。
+
 ## 文件清单
 
 家里 PC `<项目目录>\relay\`：

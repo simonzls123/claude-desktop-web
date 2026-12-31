@@ -59,6 +59,9 @@ export interface Msg {
   files?: FileRef[];
   images?: ImgRef[];
   ts?: string;
+  chars?: number;
+  truncated?: boolean;
+  parts?: number;
 }
 
 export interface SessionMeta {
@@ -102,4 +105,35 @@ export interface NewResp {
   sent?: boolean;
   draft?: boolean;
   error?: string;
+}
+
+export interface PushHelloEvent {
+  ok?: boolean;
+  seq?: number;
+  epoch?: string;
+  sessionsVersion?: number;
+  session?: string;
+  total?: number;
+  status?: string;
+  title?: string;
+  gone?: boolean;
+}
+
+export interface PushTranscriptEvent {
+  seq?: number;
+  session?: string;
+  start?: number;
+  total?: number;
+  messages?: Msg[];
+  status?: string;
+  title?: string;
+  reset?: boolean;
+  gone?: boolean;
+}
+
+export interface PushSessionsEvent {
+  seq?: number;
+  version?: number;
+  layout?: LayoutSection[];
+  archived?: SessionNode[];
 }
